@@ -51,6 +51,10 @@ def f35_from_norm(f_n: float, w: int, h: int) -> float:
     return float(f_n) * DIAG35 * float(max(w, h)) / float(np.hypot(w, h))
 
 
+class NoFaceError(ValueError):
+    """Kullaniciya gosterilecek Turkce mesajli hata (teknik onek yok)."""
+
+
 @dataclass
 class ViewObs:
     name: str
@@ -95,7 +99,8 @@ def fit_flame(flame: FLAME, emb: LandmarkEmbedding, views: list[ViewObs], iters_
     dev = flame.device
     lv = [v for v in views if v.landmarks is not None]
     if not lv:
-        raise ValueError("Hicbir gorunumde yuz noktasi yok; fit yapilamaz.")
+        raise NoFaceError("Hiçbir fotoğrafta yüz bulunamadı; 3D model oluşturulamıyor. Yüzün açıkça göründüğü, "
+                          "iyi ışıklı fotoğraflar yükleyin.")
 
     emb_face = torch.tensor(emb.face_idx, device=dev)
     emb_bary = torch.tensor(emb.bary, device=dev)

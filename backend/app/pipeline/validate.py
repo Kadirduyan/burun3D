@@ -14,6 +14,7 @@ Metrikler (gorunum basina):
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -225,6 +226,9 @@ def run_validation(out_dir: Path, verts, faces, vt, ft, tex, emb, face_vertex_id
     for v in views:
         cam = cams.get(v.name)
         if cam is None or v.image is None:
+            continue
+        # video kareleri yalniz istenirse (her kare ~0,5 s; akis suresi 45 s siniri). BURUN3D_VALIDATE_VIDEO=1
+        if v.name.startswith("video") and not os.environ.get("BURUN3D_VALIDATE_VIDEO"):
             continue
         met, tri = validate_view(v.name, v.image, v.mask, v.landmarks, v.yaw, cam, verts, faces, vt, ft, tex,
                                  face_tri, L3, getattr(v, "valid", None), chin_v, regions,

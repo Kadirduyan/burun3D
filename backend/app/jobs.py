@@ -129,7 +129,9 @@ class JobManager:
                 job.stage_index = len(self.stages)
                 job.status, job.stage = "done", "Tamamlandı"
             except Exception as e:  # noqa: BLE001
-                job.status, job.error = "failed", f"{type(e).__name__}: {e}"
+                # kullaniciya donuk hatalar (NoFaceError gibi) teknik onek olmadan
+                job.status = "failed"
+                job.error = str(e) if type(e).__name__ == "NoFaceError" else f"{type(e).__name__}: {e}"
                 (job.session_dir / "error.txt").write_text(traceback.format_exc(), encoding="utf-8")
             finally:
                 job.finished = time.time()

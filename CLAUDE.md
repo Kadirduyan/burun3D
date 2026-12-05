@@ -99,6 +99,10 @@ PyTorch, OpenCV, NumPy, SciPy, trimesh, FastAPI, Three.js: BSD/Apache/MIT.
       + UV optik akış hizalama, GLB 4:4:4, anizotropi 16, boyun kanatları kaldırıldı. Burun deliği kaybı yazıldı ama araç
       testini bozduğu için kapalı (BURUN3D_NOSTRIL_W). Ölçüm: `bash tools/ab.sh <etiket>`. Ayrıntı docs/notlar.md
 - [ ] Faz 4 (→ 12:30): hız benchmark, GLB doğrulama, README, sunum, OBS provası, `git tag v1.0`.
+  - [x] Hız (sunucu kapalı): Kişi 1 34,2 s / Kişi 2 33,1 s, tepe VRAM 6,1 GB. GLB: `python tools\check_glb.py <oturum>` TAMAM.
+        README baştan yazıldı (lisans tablosu). Yüzsüz fotoğrafta Türkçe hata (NoFaceError), test_step2 9/9.
+  - [x] Sunum: `python tools\make_deck.py` → sunum/Burun3D_sunum.pptx (7 slayt; sunum/ gitignore, yüz içerir).
+  - [ ] OBS provası + teslim: docs/teslim_kontrol.md. `git tag v1.0` 12:30'da.
 
 ## Çalışma kuralları
 - Her adım: tam çalışır kod (placeholder yok) + çalıştırma komutu + "şu çıktıyı görürsen geç" doğrulaması.

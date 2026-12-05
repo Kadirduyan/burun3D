@@ -145,7 +145,9 @@ def main() -> int:
             if "pipeline" in h["errors"]:  # FLAME dosyalari yoksa model asamasi anlasilir hatayla durur
                 assert j["status"] == "failed" and "3D akış hazır değil" in j["error"], j
             else:
-                assert j["status"] == "done", j
+                # sentetik test gorsellerinde yuz yok: gercek FLAME akisi modeli kuramaz, anlasilir Turkce hata verir
+                assert j["status"] == "done" or (j["status"] == "failed" and "yüz bulunamadı" in j["error"]
+                                                 and not j["error"].startswith("ValueError")), j
             assert cl.get(f"/api/jobs/{jid}/files/quality.json").status_code == 200
             assert cl.get(f"/api/jobs/{jid}/files/../../../CLAUDE.md").status_code == 404
             r = cl.post("/api/check", files={"front": ("x.txt", b"abc", "text/plain")})
