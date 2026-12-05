@@ -1,0 +1,17 @@
+# torch / torchvision AYRI kurulur (cu128) -> setup_env.ps1
+numpy>=1.26,<2.3
+opencv-python>=4.10
+mediapipe>=0.10.18
+scipy>=1.13
+trimesh>=4.4
+pygltflib>=1.16
+Pillow>=10.4
+fastapi>=0.115
+uvicorn[standard]>=0.30
+python-multipart>=0.0.9
+huggingface_hub>=0.25
+safetensors>=0.4
+einops>=0.8
+pillow-heif>=0.18
+httpx>=0.27
+xatlas>=0.0.9

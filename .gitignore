@@ -1,0 +1,24 @@
+﻿# KVKK: yuz fotograflari, oturumlar ve buyuk agirliklar repoya girmez
+.venv/
+data/
+sessions/
+assets/vggt/
+assets/flame/
+third_party/
+setup_log.txt
+__pycache__/
+*.pyc
+frontend/node_modules/
+frontend/dist/
+
+# KVKK: yüz fotoğrafı içeren görseller ve çalışma kayıtları depoya girmez
+logs/
+docs/*.jpg
+docs/*.png
+validation/
+*.glb
+*.mp4
+# eski kopya klasörü
+/burun3d/
+# yarışma belgesi (düzenleyiciye ait)
+docs/Hackathon_3D_Burun_Yarisma_Raporu.pdf

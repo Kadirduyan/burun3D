@@ -1,0 +1,11 @@
+zaman,kisi,oturum,durum,asama_sureleri_json
+2026-12-05T16:19:18,test,20261205_161918_877,done,"{""upload_check"": 0.024, ""video"": 0.0, ""total"": 0.004}"
+2026-12-05T16:19:35,test,20261205_161935_375,done,"{""upload_check"": 0.022, ""video"": 0.0, ""total"": 0.002}"
+2026-12-05T16:37:12,test,20261205_163712_109,failed,"{""upload_check"": 0.025, ""video"": 0.0, ""total"": 0.009}"
+2026-12-05T16:39:05,test,20261205_163905_819,failed,"{""upload_check"": 0.023, ""video"": 0.0, ""total"": 0.006}"
+2026-12-05T16:39:16,test,20261205_163916_549,failed,"{""upload_check"": 0.02, ""video"": 0.0, ""total"": 0.006}"
+2026-12-05T16:41:21,test,20261205_164121_925,failed,"{""upload_check"": 0.019, ""video"": 0.0, ""total"": 0.008}"
+2026-12-05T17:00:31,test,20261205_170031_384,failed,"{""upload_check"": 0.022, ""video"": 0.0, ""total"": 0.005}"
+2026-12-05T17:00:44,test,20261205_170044_373,failed,"{""upload_check"": 0.019, ""video"": 0.0, ""total"": 0.002}"
+2026-12-05T17:42:24,kisi1,20261205_174145_762,done,"{""upload_check"": 0.176, ""video"": 1.307, ""views"": 1.304, ""fit"": 14.999, ""vggt"": 3.997, ""nose"": 3.193, ""align"": 0.002, ""texture"": 9.919, ""validate"": 4.137, ""export"": 0.163, ""model"": 37.729, ""total"": 39.063}"
+2026-12-05T20:01:58,kisi1,20261205_200128_011,done,"{""upload_check"": 0.26, ""video"": 2.088, ""views"": 1.827, ""fit"": 5.597, ""vggt"": 1.947, ""nose"": 4.513, ""hair"": 1.87, ""align"": 0.001, ""texture"": 4.31, ""validate"": 4.777, ""export"": 0.227, ""model"": 25.11, ""total"": 30.631}"
