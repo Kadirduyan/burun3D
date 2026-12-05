@@ -31,7 +31,7 @@ def vertex_normals(V: np.ndarray, F: np.ndarray) -> np.ndarray:
 
 
 def write_glb(path: Path, verts: np.ndarray, faces: np.ndarray, vt: np.ndarray, ft: np.ndarray,
-              texture_bgr: np.ndarray, jpeg_quality: int = 92) -> dict:
+              texture_bgr: np.ndarray, jpeg_quality: int = 95) -> dict:
     """pygltflib ile dogrudan GLB yazar (trimesh'in kose birlestirmesine takilmadan)."""
     import pygltflib as g
 
@@ -44,7 +44,7 @@ def write_glb(path: Path, verts: np.ndarray, faces: np.ndarray, vt: np.ndarray, 
 
     buf = io.BytesIO()
     img = Image.fromarray(texture_bgr[..., ::-1])
-    img.save(buf, format="JPEG", quality=jpeg_quality)
+    img.save(buf, format="JPEG", quality=jpeg_quality, subsampling=0)   # 4:4:4: renk ayrintisi (dudak, burun deligi) yarim cozunurluge dusmesin
     img_bytes = buf.getvalue()
 
     blobs, views, accessors = [], [], []

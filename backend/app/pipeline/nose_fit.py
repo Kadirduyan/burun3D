@@ -29,6 +29,38 @@ import os as _os
 CAM_BAND = not _os.environ.get("BURUN3D_CAM_FULL")
 RADIX_W = 0.5 if _os.environ.get("BURUN3D_RADIX") else 0.0   # nasion bolgesi: DENENDI, REDDEDILDI (docs/notlar.md)
 RADIX_R = 16 * MM
+# burun deligi: on (|yaw| < NOSTRIL_YAW) goruntulerde koyu delik lekesinin agirlik merkezi = modelin GORUNEN burun
+# deligi bosluk koselerinin (asagi bakan + icbukey) izdusum merkezi. Kanatta "ikinci burun deligi" lekesini giderir.
+NOSTRIL_W = float(_os.environ.get("BURUN3D_NOSTRIL_W", 0.0))   # VARSAYILAN KAPALI: delik konumu 34->9 px iyilesti ama
+# 12 arac testinde uzunluk/kolumella ters ucgen + simetri 0,44 mm (docs/notlar.md). Acmak icin 2000.
+NOSTRIL_YAW = 25.0
+NOSTRIL_SYM = float(_os.environ.get("BURUN3D_NOSTRIL_SYM", 0.3))
+NOSTRIL_ROI = [48, 64, 98, 97, 2, 326, 327, 294, 278, 4, 1, 115, 344, 219, 439]
+
+
+def nostril_blobs(img: np.ndarray, lm: np.ndarray) -> dict:
+    """On goruntude iki burun deligi lekesinin merkezleri (piksel). Doner {"L": (x,y), "R": (x,y)} (bulunanlar)."""
+    H, W = img.shape[:2]
+    pts = lm[NOSTRIL_ROI, :2].astype(np.float32)
+    roi = np.zeros((H, W), np.uint8)
+    cv2.fillConvexPoly(roi, cv2.convexHull(pts).astype(np.int32), 1)
+    if roi.sum() < 200:
+        return {}
+    g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    thr = 0.55 * float(np.median(g[roi > 0]))
+    blob = ((g < thr) & (roi > 0)).astype(np.uint8)
+    blob = cv2.morphologyEx(blob, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    n, lab, st, cen = cv2.connectedComponentsWithStats(blob)
+    amin = max(15, 0.004 * roi.sum())
+    mid = float(lm[2, 0])
+    out = {}
+    for side, sel in (("L", lambda x: x < mid), ("R", lambda x: x >= mid)):
+        ks = [k for k in range(1, n) if st[k, cv2.CC_STAT_AREA] >= amin and sel(cen[k, 0])]
+        if ks:
+            m = np.isin(lab, ks)
+            ys, xs = np.nonzero(m)
+            out[side] = (float(xs.mean()), float(ys.mean()), int(m.sum()))
+    return out
 
 
 @dataclass
@@ -176,13 +208,56 @@ def refine_nose(verts: np.ndarray, faces: np.ndarray, masks: dict[str, np.ndarra
                           W, H, max(cam.width, cam.height)))
         used["silhouette_views"].append(v.name)
 
+    # ---------------- burun deligi (on goruntuler)
+    nos_terms = []
+    if NOSTRIL_W > 0:
+        from .raster import rasterize
+        from .texture import _vertex_normals
+
+        Nv = _vertex_normals(verts, faces)
+        nb = [set() for _ in range(len(verts))]
+        for a, b_, c_ in faces[np.isin(faces, nose).any(1)]:
+            nb[a] |= {b_, c_}; nb[b_] |= {a, c_}; nb[c_] |= {a, b_}
+        conc = np.array([np.dot(verts[list(nb[i])].mean(0) - verts[i], Nv[i]) if nb[i] else 0.0 for i in nose])
+        cav = nose[(Nv[nose, 1] < -0.3) & (conc > 0.1 * MM)]
+        for v in views:
+            if (v.landmarks is None or v.image is None or v.name not in cameras or abs(v.yaw) > NOSTRIL_YAW):
+                continue
+            cam = cameras[v.name]
+            bl = nostril_blobs(v.image, v.landmarks)
+            if not bl:
+                continue
+            sc = min(1.0, 800 / max(cam.width, cam.height))
+            p2, z = cam.project(verts)
+            _, _, zb = rasterize(p2 * sc, z, faces, round(cam.height * sc), round(cam.width * sc))
+            pc = p2[cav]
+            xi = np.clip(np.round(pc[:, 0] * sc).astype(int), 0, zb.shape[1] - 1)
+            yi = np.clip(np.round(pc[:, 1] * sc).astype(int), 0, zb.shape[0] - 1)
+            vis = z[cav] <= zb[yi, xi] + 1.5 * MM
+            mid = float(v.landmarks[2, 0])
+            for side, (bx, by, area) in bl.items():
+                sd = (pc[:, 0] < mid) if side == "L" else (pc[:, 0] >= mid)
+                # gorunen bosluk koseleri; yoksa (FLAME deligi onden kapali: Kisi 1) o taraftaki tum bosluk koseleri
+                sel = vis & sd if (vis & sd).sum() >= 3 else sd
+                if sel.sum() < 3:
+                    continue
+                c0 = pc[sel].mean(0)
+                nos_terms.append((torch.tensor(cav[sel], device=dev),
+                                  torch.tensor(cam.R, dtype=torch.float32, device=dev),
+                                  torch.tensor(cam.t, dtype=torch.float32, device=dev), cam.f / cam.S,
+                                  torch.tensor((np.array([bx, by]) - cam.center) / cam.S, dtype=torch.float32, device=dev),
+                                  v.weight))
+                used.setdefault("nostril", {}).setdefault(v.name, {})[side] = {
+                    "blob_px": [round(bx, 1), round(by, 1)], "area_px": area, "n_verts": int(sel.sum()), "visible": int((vis & sd).sum()),
+                    "err_before_px": round(float(np.linalg.norm(c0 - [bx, by])), 1)}
+
     # ---------------- VGGT
     vg = None
     if vggt_points is not None and len(vggt_points) > 50:
         vg = torch.tensor(vggt_points, dtype=torch.float32, device=dev)
         used["vggt_points"] = int(len(vggt_points))
 
-    if not lmk_terms and not sil_terms and vg is None:
+    if not lmk_terms and not sil_terms and vg is None and not nos_terms:
         return NoseFitResult(verts, cameras, 0.0, 0.0, {}, time.perf_counter() - t0, used)
 
     # ---------------- duzenleme yapilari
@@ -224,12 +299,21 @@ def refine_nose(verts: np.ndarray, faces: np.ndarray, masks: dict[str, np.ndarra
             ct = (a + 0.5 * b) / (MM * MM)
             total = total + 0.05 * ct
             losses["vggt"] = float(ct.detach())
+        if nos_terms:
+            nt = 0.0
+            for idx, R, t, f, tgt, w in nos_terms:
+                uv, _ = project_t(V[idx], R, t, torch.tensor(f, device=dev))
+                nt = nt + w * (uv.mean(0) - tgt).pow(2).sum()
+            nt = nt / len(nos_terms)
+            total = total + NOSTRIL_W * nt
+            losses["nostril"] = float(nt.detach())
         D = delta * w_t
         Dp = torch.cat([D, zero_row])
         lap = (Dp[E[:, 0]] - Dp[E[:, 1]]).pow(2).sum(1).mean() / (MM * MM)
         sym = ((D * flip)[mir_local] - D).pow(2).sum(1).mean() / (MM * MM)
         mag = D.pow(2).sum(1).mean() / (MM * MM)
-        total = total + 0.5 * lap + 0.02 * sym + 0.005 * mag
+        # burun deligi terimi taraf taraf ceker: simetri daha guclu (araclarin ayna esleri ve ters ucgen testi)
+        total = total + 0.5 * lap + (NOSTRIL_SYM if nos_terms else 0.02) * sym + 0.005 * mag
         total.backward()
         opt.step()
         with torch.no_grad():  # emniyet: en fazla max_shift_mm
@@ -239,6 +323,13 @@ def refine_nose(verts: np.ndarray, faces: np.ndarray, masks: dict[str, np.ndarra
     with torch.no_grad():
         D = (delta * w_t).norm(dim=1)
         out = current().cpu().numpy()
+        if nos_terms and "nostril" in used:
+            k = 0
+            for vn_, sides in used["nostril"].items():
+                for side, d in sides.items():
+                    idx, R, t, f, tgt, w = nos_terms[k]; k += 1
+                    uv, _ = project_t(torch.tensor(out[idx.cpu().numpy()]), R.cpu(), t.cpu(), torch.tensor(f))
+                    d["err_after_px"] = round(float((uv.mean(0) - tgt.cpu()).norm() * cameras[vn_].S), 1)
     return NoseFitResult(out, new_cams, float(D.max() / MM), float(D.mean() / MM), losses,
                          time.perf_counter() - t0, used)
 

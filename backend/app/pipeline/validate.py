@@ -32,7 +32,8 @@ TRI_H = 560          # uclu karelerin yuksekligi
 RENDER_MAX = 800     # render en uzun kenari (hiz)
 
 TARGETS = {"lmk_rms_px": ("<", 2.0), "lmk_nose_rms_px": ("<", 1.5), "sil_iou": (">", 0.95), "head_iou": (">", 0.94),
-           "nose_contour_mm": ("<", 1.5), "ssim_face": (">", None)}
+           "nose_contour_mm": ("<", 1.5), "ssim_face": (">", None),
+           "sharp_eyes": (">", 0.8), "sharp_nose": (">", 0.8), "sharp_ears": (">", 0.8)}
 
 
 def model_landmarks(verts: np.ndarray, faces: np.ndarray, emb) -> np.ndarray:
@@ -61,7 +62,9 @@ def ssim_masked(a: np.ndarray, b: np.ndarray, m: np.ndarray) -> float:
 
 def validate_view(name: str, image: np.ndarray, person_mask: np.ndarray | None, mp_lmk: np.ndarray | None,
                   yaw: float, cam: Camera, verts, faces, vt, ft, tex, face_tri: np.ndarray, L3: np.ndarray,
-                  head_mask: np.ndarray | None = None, chin_v: np.ndarray | None = None) -> tuple[dict, np.ndarray]:
+                  head_mask: np.ndarray | None = None, chin_v: np.ndarray | None = None,
+                  regions: dict | None = None, nose_v: np.ndarray | None = None, out_dir: Path | None = None
+                  ) -> tuple[dict, np.ndarray]:
     H, W = image.shape[:2]
     met: dict = {"yaw": round(float(yaw), 1)}
     # ---- landmark yeniden izdusum (tam cozunurluk)
@@ -144,6 +147,38 @@ def validate_view(name: str, image: np.ndarray, person_mask: np.ndarray | None, 
     met["ssim_face"] = round(ssim_masked(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), cv2.cvtColor(rend, cv2.COLOR_BGR2GRAY),
                                          face_px), 3)
 
+    # ---- bolge keskinligi: bant enerjisi (varyans) render / foto (ayni olcek, yalniz bolgenin gorunen pikselleri)
+    if regions:
+        gi = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        gr = cv2.cvtColor(rend, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        # bant geciren (DoG 1 / 2,5 px): render'in piksel ustu ortusme (aliasing) gurultusu keskinlik sayilmasin
+        band = lambda g: cv2.GaussianBlur(g, (0, 0), 1.0) - cv2.GaussianBlur(g, (0, 0), 2.5)
+        li, lr = band(gi), band(gr)
+        ff = np.clip(fid, 0, None)
+        for rn, rtri in regions.items():
+            rm = (mm & rtri[ff]).astype(np.uint8)
+            rm = cv2.erode(rm, np.ones((5, 5), np.uint8)) > 0       # siluet kenari sayilmaz
+            if rm.sum() < 300:
+                continue
+            vi, vr = float(li[rm].var()), float(lr[rm].var())
+            met[f"sharp_{rn}"] = round(vr / max(vi, 1e-6), 3)
+
+    # ---- burun yakin plani icin kirpim (render'i tools/compare_view.py yapar: akis suresine eklenmez)
+    if nose_v is not None and out_dir is not None:
+        pn, _ = cam.project(verts[nose_v])
+        x0, y0 = pn.min(0)
+        x1, y1 = pn.max(0)
+        pad = 0.35 * max(x1 - x0, y1 - y0)
+        x0, y0 = int(max(0, x0 - pad)), int(max(0, y0 - pad))
+        x1, y1 = int(min(W, x1 + pad)), int(min(H, y1 + pad))
+        if x1 - x0 > 8 and y1 - y0 > 8:
+            crop = image[y0:y1, x0:x1]
+            cv2.imencode(".png", crop)[1].tofile(str(Path(out_dir) / f"{name}_nosecrop.png"))
+            if person_mask is not None:
+                cv2.imencode(".png", person_mask[y0:y1, x0:x1].astype(np.uint8) * 255)[1].tofile(
+                    str(Path(out_dir) / f"{name}_nosecrop_mask.png"))
+            met["nose_crop"] = [x0, y0, x1 - x0, y1 - y0]
+
     # ---- uclu gorsel
     over = img.copy()
     over[mm] = (0.5 * img[mm] + 0.5 * rend[mm]).astype(np.uint8)
@@ -166,7 +201,8 @@ def validate_view(name: str, image: np.ndarray, person_mask: np.ndarray | None, 
     return met, np.hstack(tiles)
 
 
-def run_validation(out_dir: Path, verts, faces, vt, ft, tex, emb, face_vertex_idx, views, cams) -> dict:
+def run_validation(out_dir: Path, verts, faces, vt, ft, tex, emb, face_vertex_idx, views, cams,
+                   masks: dict | None = None) -> dict:
     t0 = time.perf_counter()
     vdir = Path(out_dir) / "validation"
     vdir.mkdir(parents=True, exist_ok=True)
@@ -175,13 +211,24 @@ def run_validation(out_dir: Path, verts, faces, vt, ft, tex, emb, face_vertex_id
     fv[face_vertex_idx] = True
     face_tri = np.nonzero(fv[faces].all(1))[0]
     chin_v = np.asarray(face_vertex_idx)
+    regions, nose_v = {}, None
+    if masks:
+        def tri_of(keys):
+            m = np.zeros(len(verts), bool)
+            for k in keys:
+                if k in masks:
+                    m[masks[k]] = True
+            return m[faces].all(1)
+        regions = {"eyes": tri_of(["eye_region"]), "nose": tri_of(["nose"]), "ears": tri_of(["left_ear", "right_ear"])}
+        nose_v = np.asarray(masks["nose"]) if "nose" in masks else None
     per = {}
     for v in views:
         cam = cams.get(v.name)
         if cam is None or v.image is None:
             continue
         met, tri = validate_view(v.name, v.image, v.mask, v.landmarks, v.yaw, cam, verts, faces, vt, ft, tex,
-                                 face_tri, L3, getattr(v, "valid", None), chin_v)
+                                 face_tri, L3, getattr(v, "valid", None), chin_v, regions,
+                                 None if v.name.startswith("video") else nose_v, vdir)
         per[v.name] = met
         cv2.imencode(".jpg", tri, [cv2.IMWRITE_JPEG_QUALITY, 88])[1].tofile(str(vdir / f"{v.name}.jpg"))
     summ = summarize(per)

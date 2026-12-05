@@ -240,3 +240,48 @@ Geri alındı (`BURUN3D_RADIX=1` ile açılabilir).
 - **F19**: 375 px'te kişi sekmeleri "Kişi/1" diye kırılıyordu; sekmeler kendi satırında, yana kaydırmalı. Taşma yok.
 - F8/F9 (aynı kamera, Öncesi/Sonrası etiketleri), perde, ölçümler, fark haritası (0–3 mm lejant) arayüzde görüldü.
 - GLB (boyun kesik) trimesh'te dokulu açılıyor: ~6320 köşe, ~9930 üçgen, 2048² doku.
+
+## Kişi 2 karşılaştırma düzeltmeleri (6 Aralık 00:35–02:15)
+Ölçüm aracı: `bash tools/ab.sh <etiket>` (Kişi 1+2 çalıştırır, süre/metrik + `logs/ab/<etiket>/` altında
+6 görünüm ve burun 4x yakın plan: `tools/compare_view.py`). Burun 4x render'ı akış dışında (akış süresine eklenmez).
+Yeni metrik: `sharp_eyes/nose/ears` = bölgede render / fotoğraf bant enerjisi (DoG 1–2,5 px; düz Laplacian
+render'ın örtüşme gürültüsünü keskinlik sayıp 3–10 veriyordu).
+
+| | Kişi 1 önce | Kişi 1 sonra | Kişi 2 önce | Kişi 2 sonra |
+|---|---|---|---|---|
+| Süre (yükleme→model) | 28,4 s | 33,2 s | 27,6 s | 32,0 s |
+| Tepe VRAM | 5,52 GB | 6,11 GB | 5,52 GB | 6,10 GB |
+| Baş IoU | 0,872 | 0,872 | 0,903 | 0,903 |
+| Profil burun konturu | 1,00 mm | 1,06 mm | 1,05 mm | 1,02 mm |
+| Burun landmark RMS | 5,83 px | 5,75 px | 8,32 px | 8,33 px |
+| SSIM (yüz) | 0,622 | 0,537 | 0,767 | 0,696 |
+| Keskinlik göz / burun / kulak | 0,99 / 0,99 / 1,25 | 1,00 / 1,57 / 1,24 | 1,20 / 1,29 / 1,11 | 1,21 / 1,94 / 1,09 |
+| 12 araç (`test_tools`) | TAMAM | TAMAM | TAMAM | TAMAM |
+"Önce" = profil araması kapalı, eski ağırlıklı ortalama doku (v0b). Kontur ±0,15 mm koşudan koşuya oynuyor.
+
+- **0) Süre:** arayüzde Kişi 2 60,3 s sürmüştü; neden `fit` aşaması 4 → 36,6 s: eğitim paketinden taşınan profil kamera
+  araması (`profile_cam.py`, iki profil × ~16 s). Üstelik SSIM 0,77 → 0,61, kontur 1,06 → 1,34 mm, VGGT kapıdan
+  düştü. **Varsayılan kapalı** (`BURUN3D_PROFSEARCH=1`). Tam profil olmayan profil fotoğrafı (ölçülen |yaw| < 58°)
+  artık noktalarıyla kullanılıyor (`PROFILE_SAT_YAW`).
+- **1) Doku:** ağırlıklı ortalama yerine texel başına TEK görüntü (`texture._select_labels`): veri maliyeti
+  1 − (açı/görünürlük ağırlığı × piksel yoğunluğu, video cezalı) normalize; komşu etiket farklıysa
+  λ(1 + renk farkı/12) cezası, ICM (1024² ızgara, ≤8 tur, ~0,5 s) → dikiş iki görüntünün aynı göründüğü yere kayar;
+  dikiş boyunca alçak frekans multiband ile eşitlenir (Poisson yerine; ince ayrıntı hiç üst üste binmez).
+  Önce her görüntü UV'de ön fotoğrafa optik akışla (DIS, yerel kontrast normalize) hizalanır (`_align_views`);
+  akışın medyanı 0,006·S'den büyükse (profillerde 40–120 texel: çöp akış, burun deliğini siliyordu) uygulanmaz.
+  45°'de gözenek/sakal ayrıntısı belirgin arttı; SSIM düşüşü beklenen: eski harmanlama her görünüme kendi
+  fotoğrafının rengini karıştırıyordu (SSIM o yüzden yüksekti), şimdi her bölge tek fotoğraftan.
+  GLB dokusu 4:4:4 JPEG q95 (renk alt örnekleme yok); Three.js anizotropi = max (16), mipmap trilinear, sRGB.
+  Doku yoğunluğu 5,1 texel/mm ≥ ön fotoğraf 4,7 (Kişi 1) / 3,6 (Kişi 2) px/mm.
+  Denenip bırakılan: λ 0,12 (fark yok). Kalan: 45°'de burun kanadında koyu leke ve profilde soluk burun deliği —
+  doku değil GEOMETRİ: FLAME burun deliği boşluğu fotoğraftakinden yukarıda/arkada (Kişi 1'de önden tamamen kapalı,
+  boşluk köşeleri 10–15 mm geride).
+- **2) Burun deliği kaybı** (`nose_fit.nostril_blobs`): ön görüntüde koyu delik lekeleri (MediaPipe burun altı
+  çokgeni, eşik 0,55 × medyan) ↔ modelin aşağı bakan + içbükey burun köşelerinin izdüşüm merkezi. Kişi 1 önde
+  34/43 → 9/17 px, profilde delik doğru yerde göründü; Kişi 2 10 → 6 px. AMA 12 araç testi bozuldu (uzunluk/kolumella
+  ±3–5 mm'de 1–6 ters üçgen, simetri 0,28–0,44 mm > 0,25); simetri ağırlığı 0,3 de yetmedi. **Varsayılan kapalı**
+  (`BURUN3D_NOSTRIL_W=2000` ile açılır). Yapılmadı: burun alt-bölümleme (topoloji değişikliği GLB, UV, landmark
+  gömme, araç ağırlıkları ve arayüzü kod dondurmadan önce riske atıyordu), alar genişliği kaybı, MoGe-2.
+- **3) Boyun** (yalnız GLB/pafta, `run._shape_neck`): çene altı 5 mm'den itibaren 15 mm geçişle boyun kesiti
+  çene altı 20 mm halkasının yarıçapına ve en fazla 58 × 62 mm elipse çekilir (omuz kanatları gitti), çene altı
+  50 mm'den kesilir, sarkan köşeler kesim düzlemine oturur (düz alt kenar). Yüz/kafa köşeleri değişmez.

@@ -24,6 +24,7 @@ log = logging.getLogger("burun3d.pipeline")
 TEX_SIZE = 2048
 EYE_FRONT_FALLOFF = 0.008  # m, goz bolgesi (yalniz on foto) kenar gecisi
 NECK_CUT = 0.050        # m, cene altindan
+PROFILE_SAT_YAW = 58.0  # MediaPipe gercek profilde ~61-64'te doyar; altinda olculen aci/noktalar kullanilir
 TEX_SIZE_HI = 4096      # buyuk (orijinal) fotograflarda: 2048 doku burunda ~3,5 texel/mm, 12 MP foto ~9 px/mm
 
 
@@ -132,9 +133,10 @@ def run_head(p: HeadPipeline, out_dir: Path, photos: dict, checks: dict, video_f
         lm = c.face.landmarks if (c is not None and c.face is not None) else None
         yaw = c.yaw if (c is not None and c.yaw is not None) else fit_default_yaw(name)
         pitch = c.pitch if (c is not None and c.pitch is not None) else 0.0
-        if name in ("right90", "left90"):
+        if name in ("right90", "left90") and (lm is None or c.yaw is None or abs(c.yaw) >= PROFILE_SAT_YAW):
             # MediaPipe gercek profilde yaw'i ~61-64'te doyurur ve noktalari yanlis yerlestirir (Kisi 2: siluet
             # IoU 0.62). Profilde noktalar KULLANILMAZ: kamera siluetten, aci nominal +-90'dan baslar.
+            # Olculen aci doymadiysa (Kisi 3 'sag profil' ~54 derece) foto gercek profil degil: noktalarla devam.
             lm, yaw, pitch = None, fit_default_yaw(name), 0.0
         cat = p.segmenter.categories(img)
         views.append(fit.ViewObs(name, lm, img.shape[1], img.shape[0], yaw, pitch, 1.0, img,
@@ -155,9 +157,21 @@ def run_head(p: HeadPipeline, out_dir: Path, photos: dict, checks: dict, video_f
     fr = fit.fit_flame(p.flame, p.emb, views)
     cams = dict(fr.cameras)
     ref = cams.get("front") or next(iter(cams.values()))
+    prof_info = {}
     for v in views:
         if v.name not in cams:
             cams[v.name] = fit.camera_for_profile(fr.verts, v, ref)
+            # aci/egim/olcek/kayma aramasi: VARSAYILAN KAPALI (Kisi 2: +32 s, SSIM 0,77->0,61, kontur 1,06->1,34 mm,
+            # VGGT kapidan dustu). BURUN3D_PROFSEARCH=1 ile acilir.
+            if v.mask is not None and v.cat is not None and os.environ.get("BURUN3D_PROFSEARCH"):
+                try:
+                    from .profile_cam import search_profile_camera
+
+                    cams[v.name], prof_info[v.name] = search_profile_camera(
+                        fr.verts, p.flame.faces, p.masks, cams[v.name], v.mask, (v.cat == seg.FACE_SKIN))
+                except Exception as e:  # noqa: BLE001
+                    prof_info[v.name] = {"error": f"{type(e).__name__}: {e}"}
+    info["profile_cam"] = prof_info
     verts = fr.verts
     info["fit"] = {"landmark_err_px": {k: round(x, 2) for k, x in fr.lmk_err_px.items()},
                    "elapsed_s": round(fr.elapsed_s, 3), "iters": fr.iters,
@@ -295,12 +309,12 @@ def run_head(p: HeadPipeline, out_dir: Path, photos: dict, checks: dict, video_f
     done("texture", t)
 
     # boyun: cene altindan NECK_CUT asagisi kesilir (yaka altinda fotoda hic gorunmuyor, leke/dolgu birakiyordu)
-    faces_out, ft_out = p.flame.faces, p.uvt.ft
+    faces_out, ft_out, verts_out = p.flame.faces, p.uvt.ft, verts
     if "face" in p.masks:
         chin_y = float(verts[p.masks["face"], 1].min())
-        keep = ~(verts[p.flame.faces, 1] < chin_y - NECK_CUT).all(1)
+        verts_out, keep, ninfo = _shape_neck(verts, p.flame.faces, p.masks, chin_y)
         faces_out, ft_out = p.flame.faces[keep], p.uvt.ft[keep]
-        info["neck_cut"] = {"below_chin_mm": NECK_CUT * 1000, "faces_removed": int((~keep).sum())}
+        info["neck_cut"] = {"below_chin_mm": NECK_CUT * 1000, "faces_removed": int((~keep).sum()), **ninfo}
 
     # ---------------- kendi kendini dogrulama (her girdi acisindan render + metrikler)
     t = stage("validate", "Model fotoğraflarla karşılaştırılıyor")
@@ -308,7 +322,7 @@ def run_head(p: HeadPipeline, out_dir: Path, photos: dict, checks: dict, video_f
         from .validate import run_validation
 
         info["validation"] = run_validation(out_dir, verts, p.flame.faces, p.uvt.vt, p.uvt.ft, tex, p.emb,
-                                            p.masks.get("face", np.arange(len(verts))), views, cams)
+                                            p.masks.get("face", np.arange(len(verts))), views, cams, p.masks)
     except Exception as e:  # noqa: BLE001
         info["validation"] = {"error": f"{type(e).__name__}: {e}"}
         log.exception("dogrulama yapilamadi")
@@ -320,7 +334,7 @@ def run_head(p: HeadPipeline, out_dir: Path, photos: dict, checks: dict, video_f
     import cv2
 
     cv2.imencode(".jpg", tex, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tofile(str(out_dir / "texture.jpg"))
-    g = export.write_glb(out_dir / "model.glb", verts, faces_out, p.uvt.vt, ft_out, tex)
+    g = export.write_glb(out_dir / "model.glb", verts_out, faces_out, p.uvt.vt, ft_out, tex)
     from ..nose import regions as _rg
     if _rg.TEMPLATE_V is None:
         _rg.set_template(p.flame.v_template.detach().cpu().numpy() if hasattr(p.flame.v_template, "detach")
@@ -360,7 +374,7 @@ def run_head(p: HeadPipeline, out_dir: Path, photos: dict, checks: dict, video_f
 
         k = out_dir.parent.name
         title = f"Burun3D — {k.replace('kisi', 'Kişi ')} — 6 görünüm ({out_dir.name})"
-        info["pafta"] = pafta_mod.write_session_pafta(out_dir, verts, faces_out, p.uvt.vt, ft_out, tex,
+        info["pafta"] = pafta_mod.write_session_pafta(out_dir, verts_out, faces_out, p.uvt.vt, ft_out, tex,
                                                       meta["measure"], title)
     except Exception as e:  # noqa: BLE001
         info["pafta"] = {"error": f"{type(e).__name__}: {e}"}
@@ -370,6 +384,56 @@ def run_head(p: HeadPipeline, out_dir: Path, photos: dict, checks: dict, video_f
             "coverage": tstats.get("coverage"), "vggt_used": info["vggt"].get("used", False),
             "nose_fit": info["nose_fit"], "landmark_err_px": info["fit"]["landmark_err_px"],
             "validation": info.get("validation")}
+
+
+def _shape_neck(verts, faces, masks, chin_y):
+    """Yalniz GLB/pafta icin boyun: FLAME boyun tabani omuza dogru acilir ("omuz kanatlari"). Cene altinda
+    NECK_REF asagidaki halkanin yaricapi boyunca boyun silindire cekilir (yumusak gecis), cene altindan NECK_CUT
+    asagisi kesilir ve kesimden sarkan koseler kesim duzlemine oturtulur (duz, temiz alt kenar).
+    Kafa/yuz koseleri degismez (arac agirliklari ve olcumler etkilenmez)."""
+    NECK_REF, NECK_BLEND = 0.020, 0.015
+    V = verts.copy()
+    y = V[:, 1]
+    face = np.zeros(len(V), bool)
+    for k in ("face", "left_ear", "right_ear", "scalp", "forehead", "eye_region", "nose", "lips"):
+        if k in masks:
+            face[masks[k]] = True
+    neck = (~face) & (y < chin_y - 0.005)
+    ring = neck & (np.abs(y - (chin_y - NECK_REF)) < 0.004)
+    if ring.sum() < 8:
+        keep = ~(y[faces] < chin_y - NECK_CUT).all(1)
+        return V, keep, {"shaped": False}
+    cx, cz = float(V[ring, 0].mean()), float(V[ring, 2].mean())
+    # yon bazinda referans yaricap (on/arka/yanlar farkli): 24 aci kutusu
+    ang = np.arctan2(V[:, 2] - cz, V[:, 0] - cx)
+    rad = np.hypot(V[:, 0] - cx, V[:, 2] - cz)
+    nb = 24
+    bins = ((ang + np.pi) / (2 * np.pi) * nb).astype(int) % nb
+    rref = np.full(nb, np.median(rad[ring]))
+    for b in range(nb):
+        k = ring & (bins == b)
+        if k.sum() >= 2:
+            rref[b] = rad[k].max()
+    # boyun kesiti en fazla elips (yari genislik 58 mm, yari derinlik 62 mm): FLAME tabani omuza acilir
+    ex, ez = 0.058, 0.062
+    re = 1.0 / np.sqrt((np.cos(np.linspace(-np.pi, np.pi, nb, endpoint=False) + np.pi / nb) / ex) ** 2 +
+                       (np.sin(np.linspace(-np.pi, np.pi, nb, endpoint=False) + np.pi / nb) / ez) ** 2)
+    rref = np.minimum(rref, re)
+    depth = np.clip((chin_y - 0.005 - y) / NECK_BLEND, 0, 1)            # cene altindan 5 mm sonra baslar, 15 mm'de tam
+    a = neck & (y < chin_y - 0.005)
+    rt = np.minimum(rad, rref[bins] * 1.02)
+    newr = rad + (rt - rad) * depth
+    k = np.nonzero(a & (rad > 1e-6))[0]
+    V[k, 0] = cx + (V[k, 0] - cx) * newr[k] / rad[k]
+    V[k, 2] = cz + (V[k, 2] - cz) * newr[k] / rad[k]
+    ycut = chin_y - NECK_CUT
+    keep = ~(V[faces, 1] < ycut).all(1)
+    used = np.zeros(len(V), bool)
+    used[faces[keep].ravel()] = True
+    low = used & (V[:, 1] < ycut)
+    V[low, 1] = ycut
+    return V, keep, {"shaped": True, "pulled_in_max_mm": round(float((rad - newr)[a].max()) * 1000, 1),
+                     "snapped_verts": int(low.sum())}
 
 
 def fit_default_yaw(name: str) -> float:

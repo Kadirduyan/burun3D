@@ -101,7 +101,12 @@ export class Viewer {
     if (!g0.attributes.normal) g0.computeVertexNormals();
     this.def = new Deformer(meta, g0.attributes.position.array, g0.index.array);
     const map = src.material.map || null;
-    if (map) { map.colorSpace = THREE.SRGBColorSpace; map.anisotropy = 8; }
+    if (map) {
+      map.colorSpace = THREE.SRGBColorSpace;
+      map.anisotropy = this.renderer.capabilities.getMaxAnisotropy();   // egik bakista (burun alti, kulak) keskin
+      map.minFilter = THREE.LinearMipmapLinearFilter; map.magFilter = THREE.LinearFilter;
+      map.generateMipmaps = true; map.needsUpdate = true;
+    }
     this.texMat = new THREE.MeshStandardMaterial({ map, roughness: 0.92, metalness: 0, color: map ? 0xffffff : 0xd9b8a3 });
     this.heatMat = new THREE.MeshLambertMaterial({ vertexColors: true });
     const gA = g0.clone(), gB = g0.clone();

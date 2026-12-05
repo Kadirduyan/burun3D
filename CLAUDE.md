@@ -95,6 +95,9 @@ PyTorch, OpenCV, NumPy, SciPy, trimesh, FastAPI, Three.js: BSD/Apache/MIT.
       (yerel ters-üçgen güvenlik ağı regions._unflip); kuyruk Kişi 1→2→3 tek tık (her oturumda GLB+meta+changes+pafta);
       F18 sayaç iş bitince durur; F19 mobil üst bant düzeltildi. Sınırlar: baş IoU < 0,95 (profilde kafa arkası),
       çene altı hiç görünmüyor (bulanık dolgu), göz kapağı geometrisi ayarlanmadı.
+- [x] Kişi 2 karşılaştırma (6 Ara 02:15): süre 60 → 32 s (profil araması kapatıldı), doku tek görüntü seçimi + ICM dikiş
+      + UV optik akış hizalama, GLB 4:4:4, anizotropi 16, boyun kanatları kaldırıldı. Burun deliği kaybı yazıldı ama araç
+      testini bozduğu için kapalı (BURUN3D_NOSTRIL_W). Ölçüm: `bash tools/ab.sh <etiket>`. Ayrıntı docs/notlar.md
 - [ ] Faz 4 (→ 12:30): hız benchmark, GLB doğrulama, README, sunum, OBS provası, `git tag v1.0`.
 
 ## Çalışma kuralları

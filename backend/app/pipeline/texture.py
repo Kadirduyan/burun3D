@@ -36,6 +36,18 @@ VIDEO_HARD_PENALTY = 2.5  # tek-goruntu bolgesinde video agirligi bu kadar bolun
 COS_MIN = 0.3           # siyirma acisi: bundan kucuk texeller dislanir
 MASK_ERODE_FRAC = 0.006   # segmentasyon maskesi asindirma (uzun kenarin orani; 4032 px -> 24 px; yaka sizmasi)
 EDGE_FEATHER_PX = 12.0  # (ZBUF_SIDE olceginde) siluet kenarindan bu kadar iceride tam agirlik
+# TEK GORUNTU SECIMI (agirlikli ortalama yerine): her texel tek goruntuden; dikis MRF (ICM) ile renk farkinin
+# en az oldugu yere, dikis boyunca alcak frekans multiband ile esitlenir (ince ayrinti hic ust uste binmez).
+SELECT = not os.environ.get("BURUN3D_TEX_SOFT")
+RES_POW = 1.0           # cozunurluk (piksel/m) teriminin us'u: ayni acida keskin foto video karesine yegdir
+SEAM_LAMBDA = float(os.environ.get("BURUN3D_SEAM_LAMBDA", 0.35))   # komsu farkli etiket cezasi (veri maliyeti 0..1)
+SEAM_COLOR = 12.0       # dikis renk farki olcegi (0-255): fark buyudukce dikis pahali
+ICM_ITERS = 8
+ICM_SIDE = 1024         # etiket MRF'i bu cozunurlukte (hiz); sonra en yakin komsu ile buyutulur
+ALIGN = not os.environ.get("BURUN3D_NO_TEXALIGN")   # UV uzayinda optik akisla goruntuleri on fotoya hizala
+ALIGN_MAX_FRAC = 0.012  # akis buyuklugu siniri (doku kenarinin orani; 2048 -> 25 texel ~ 5 mm)
+ALIGN_FADE_FRAC = 0.03  # ortusme disinda akis bu mesafede sifira iner
+ALIGN_TRUST_FRAC = 0.006  # olculen akisin medyani bundan buyukse akis guvenilmez (profilde 60-120 texel cop) -> uygulanmaz
 
 
 @dataclass
@@ -247,6 +259,126 @@ def multiband(imgs, masks, n_levels: int = 6, detail_masks=None, detail_levels: 
     return out[0]
 
 
+def _norm_contrast(g: np.ndarray) -> np.ndarray:
+    """Yerel kontrast normalizasyonu (aydinlatma farki akisi bozmasin) -> uint8."""
+    m = cv2.GaussianBlur(g, (0, 0), 6)
+    d = g - m
+    sd = np.sqrt(cv2.GaussianBlur(d * d, (0, 0), 6)) + 4.0
+    return np.clip(128 + 40 * d / sd, 0, 255).astype(np.uint8)
+
+
+def _align_views(imgs, vmask, ref: int, S: int, names, stats):
+    """Her goruntunun UV gorselini referans (on foto) UV gorseline optik akisla (DIS) hizalar, yerinde.
+    Kamera/geometri hatasindan ayni ayrinti (burun deligi, kas, ben) iki goruntude UV'de farkli yere duser; tek
+    goruntu seciminde dikis bunu kesince cift kontur olur. Akis yalniz ortusme bolgesinde olculur, disarida
+    push-pull ile yayilip ALIGN_FADE_FRAC mesafede sifira iner; buyuklugu ALIGN_MAX_FRAC ile sinirli."""
+    import torch
+    import torch.nn.functional as F
+
+    t0 = time.perf_counter()
+    K = imgs.shape[0]
+    r = 2
+    s2 = S // r
+    g = F.avg_pool2d(imgs.float().mean(1, keepdim=True), r)[:, 0].cpu().numpy()          # (K,s2,s2)
+    vm = (-F.max_pool2d(-vmask.float()[:, None], r))[:, 0].cpu().numpy() > 0.5            # min-pool
+    nref = _norm_contrast(g[ref])
+    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    info = {}
+    yy, xx = torch.meshgrid(torch.arange(S, device=imgs.device, dtype=torch.float32),
+                            torch.arange(S, device=imgs.device, dtype=torch.float32), indexing="ij")
+    lim = ALIGN_MAX_FRAC * s2
+    for k in range(K):
+        if k == ref:
+            continue
+        ov = cv2.erode((vm[k] & vm[ref]).astype(np.uint8), np.ones((5, 5), np.uint8))
+        if int(ov.sum()) < 2000:
+            info[names[k]] = "ortusme yok"
+            continue
+        fl = dis.calc(nref, _norm_contrast(g[k]), None)                 # nref(x) ~ nk(x + fl)
+        med = float(np.median(np.linalg.norm(fl, axis=2)[ov > 0]))
+        if med > ALIGN_TRUST_FRAC * s2:
+            info[names[k]] = {"skipped": "akis guvenilmez", "median_px": round(med * r, 1)}
+            continue
+        w = ov.astype(np.float32)
+        fl = push_pull(fl * 1.0, w)
+        dist = cv2.distanceTransform((1 - ov).astype(np.uint8), cv2.DIST_L2, 3)
+        fade = np.clip(1.0 - dist / (ALIGN_FADE_FRAC * s2), 0, 1)
+        fl = cv2.GaussianBlur(fl, (0, 0), 3) * fade[..., None]
+        mag = np.linalg.norm(fl, axis=2, keepdims=True)
+        fl = fl * np.minimum(1.0, lim / np.maximum(mag, 1e-6))
+        info[names[k]] = {"median_px": round(float(np.median(mag[ov > 0])) * r, 2),
+                          "p90_px": round(float(np.percentile(mag[ov > 0], 90)) * r, 2)}
+        ft = torch.tensor(cv2.resize(fl, (S, S), interpolation=cv2.INTER_LINEAR) * r, device=imgs.device)
+        gx = (xx + ft[..., 0]) / (S - 1) * 2 - 1
+        gy = (yy + ft[..., 1]) / (S - 1) * 2 - 1
+        grid = torch.stack([gx, gy], -1)[None]
+        imgs[k] = F.grid_sample(imgs[k:k + 1].float(), grid, mode="bilinear", padding_mode="border",
+                                align_corners=True)[0].half()
+    stats["align"] = {"views": info, "elapsed_s": round(time.perf_counter() - t0, 3)}
+
+
+def _select_labels(Wst, Dst, vid_cols, imgs, vidx, S, best, hard_tex, has, stats):
+    """Texel basina TEK goruntu etiketi. Veri maliyeti: 1 - skor/max (skor = aci/gorunurluk agirligi x
+    cozunurluk^RES_POW, video cezali). Duzgunluk: komsu etiket farkliysa SEAM_LAMBDA x (1 + renk farki / SEAM_COLOR)
+    -> dikis iki goruntunun ayni gorundugu yere kayar. ICM (iteratif kosullu mod), ICM_SIDE cozunurlukte.
+    Tek-goruntu bolgeleri (kulak, sac derisi) eski secimle sabit."""
+    import torch
+    import torch.nn.functional as F
+
+    t0 = time.perf_counter()
+    dev = Wst.device
+    K = Wst.shape[1]
+    rho = Dst / Dst.max(1, keepdim=True).values.clamp(min=1e-9)
+    sc = Wst * rho ** RES_POW * torch.where(vid_cols, 1.0 / VIDEO_HARD_PENALTY, 1.0)[None]
+    sc = sc / sc.max(1, keepdim=True).values.clamp(min=1e-12)
+    D = torch.full((K, S * S), 4.0, device=dev)
+    D[:, vidx] = torch.where(Wst.T > 1e-4, 1.0 - sc.T, torch.full_like(sc.T, 4.0))
+    hv = torch.zeros(S * S, device=dev, dtype=torch.bool)
+    hv[vidx] = has
+    fixed = torch.zeros(S * S, device=dev, dtype=torch.bool)
+    if hard_tex is not None:
+        fixed[vidx[hard_tex]] = True
+    lab0 = torch.zeros(S * S, device=dev, dtype=torch.long)
+    lab0[vidx] = best
+    r = max(1, S // ICM_SIDE)
+    s2 = S // r
+    Dl = F.avg_pool2d(D.view(1, K, S, S), r)[0]                               # (K,s2,s2)
+    Il = F.avg_pool2d(imgs.float(), r)                                         # (K,3,s2,s2)
+    hl = F.max_pool2d(hv.view(1, 1, S, S).float(), r)[0, 0] > 0
+    fx = F.max_pool2d(fixed.view(1, 1, S, S).float(), r)[0, 0] > 0
+    lab = Dl.argmin(0)
+    lab_fixed = F.interpolate(lab0.view(1, 1, S, S).float(), size=(s2, s2), mode="nearest")[0, 0].long()
+    lab = torch.where(fx, lab_fixed, lab)
+    shifts = ((0, 1), (0, -1), (1, 0), (-1, 0))
+    changed = 0
+    for it in range(ICM_ITERS):
+        cost = Dl.clone()
+        for dy, dx in shifts:
+            nl = torch.roll(lab, (dy, dx), (0, 1))
+            nh = torch.roll(hl, (dy, dx), (0, 1))
+            In = Il.gather(0, nl[None, None].expand(1, 3, s2, s2))             # komsunun etiketinin rengi, bu pikselde
+            diff = (Il - In).abs().mean(1)                                     # (K,s2,s2)
+            pen = SEAM_LAMBDA * (1.0 + diff / SEAM_COLOR)
+            ne = torch.arange(K, device=dev)[:, None, None] != nl[None]
+            cost += pen * ne * nh[None]
+        new = cost.argmin(0)
+        new = torch.where(fx | ~hl, lab, new)
+        changed = int((new != lab).sum())
+        lab = new
+        if changed < 50:
+            break
+    up = F.interpolate(lab.view(1, 1, s2, s2).float(), size=(S, S), mode="nearest")[0, 0].long().view(-1)
+    out = up[vidx]
+    if hard_tex is not None:
+        out = torch.where(hard_tex, best, out)
+    # gecersiz secim (o goruntu texeli gormuyor: kaba izgara siniri) -> veri maliyeti en dusuk
+    bad = (Wst.gather(1, out[:, None])[:, 0] <= 1e-4) & has
+    out = torch.where(bad, (1.0 - sc + (Wst <= 1e-4) * 4.0).argmin(1), out)
+    stats["select"] = {"icm_iters": it + 1, "last_changed": changed, "bad_fixed": int(bad.sum()),
+                       "elapsed_s": round(time.perf_counter() - t0, 3)}
+    return out
+
+
 def bake_texture(verts: np.ndarray, faces: np.ndarray, uv: UVCache, views: list[TexView],
                  ref_view: str = "front", skin_region: Optional[np.ndarray] = None,
                  hair_region: Optional[np.ndarray] = None, hard_region: Optional[np.ndarray] = None,
@@ -280,7 +412,7 @@ def bake_texture(verts: np.ndarray, faces: np.ndarray, uv: UVCache, views: list[
     tol = torch.full((len(b),), DEPTH_TOL, device=dev)
     if hard_tex is not None:
         tol[hard_tex] = DEPTH_TOL_HARD
-    names, cols, wts, hairs, stats = [], [], [], [], {}
+    names, cols, wts, hairs, stats, dens = [], [], [], [], {}, []
     for v in views:
         cam = v.camera
         H, W = v.image.shape[:2]
@@ -327,7 +459,7 @@ def bake_texture(verts: np.ndarray, faces: np.ndarray, uv: UVCache, views: list[
             hairs.append(F.grid_sample(hm_t, grid, mode="nearest", align_corners=True)[0, 0, 0])
         else:
             hairs.append(None)
-        names.append(v.name); cols.append(col); wts.append(w)
+        names.append(v.name); cols.append(col); wts.append(w); dens.append(cam.f / z.clamp(min=1e-3))
         stats[v.name] = {"texels": int((w > 0.05).sum())}
     Wst = torch.stack(wts, 1)                                     # (M,K)
     Cst = torch.stack(cols, 1)                                    # (M,K,3)
@@ -403,17 +535,37 @@ def bake_texture(verts: np.ndarray, faces: np.ndarray, uv: UVCache, views: list[
     vid_cols = torch.tensor([n.startswith("video") for n in names], device=dev)
     best = (Wst * torch.where(vid_cols, 1.0 / VIDEO_HARD_PENALTY, 1.0)[None]).argmax(1)
     has = Wst.max(1).values > 1e-4
-    soft = Wst ** FACE_SOFT_POW
-    soft = soft / soft.sum(1, keepdim=True).clamp(min=1e-12)
-    hard = torch.nn.functional.one_hot(best, K).float()
-    msk = (torch.where(hard_tex[:, None], hard, soft) if hard_tex is not None else soft) * has[:, None]
-    dmsk = None
-    if DETAIL_LEVELS > 0:
-        sharp = (Wst / Wst.max(1, keepdim=True).values.clamp(min=1e-12)) ** DETAIL_POW   # alt tasma olmasin
-        sharp = sharp / sharp.sum(1, keepdim=True).clamp(min=1e-12)
-        dmsk = (torch.where(hard_tex[:, None], hard, sharp) if hard_tex is not None else sharp) * has[:, None]
-        del sharp
-    del soft, hard
+    # her goruntunun UV gorseli kendi bosluklarini push-pull ile doldurur (fp16 saklanir; bellek)
+    imgs = torch.empty(K, 3, S, S, device=dev, dtype=torch.float16)
+    for k in range(K):
+        ik = torch.zeros(3, S * S, device=dev)
+        wk = torch.zeros(1, S * S, device=dev)
+        ik[:, vidx] = Cst[:, k].T
+        wk[0, vidx] = (Wst[:, k] > 1e-4).float()
+        imgs[k] = push_pull_t(ik.view(1, 3, S, S), wk.view(1, 1, S, S))[0].half()
+        del ik, wk
+    if ALIGN and SELECT:
+        vm = torch.zeros(K, S * S, device=dev, dtype=torch.bool)
+        vm[:, vidx] = (Wst > 0.05).T
+        _align_views(imgs, vm.view(K, S, S), ref, S, names, stats)
+        del vm
+    if SELECT:
+        lab = _select_labels(Wst, torch.stack(dens, 1), vid_cols, imgs, vidx, S, best, hard_tex, has, stats)
+        best = lab
+        msk = torch.nn.functional.one_hot(lab, K).float() * has[:, None]
+        dmsk = None
+    else:
+        soft = Wst ** FACE_SOFT_POW
+        soft = soft / soft.sum(1, keepdim=True).clamp(min=1e-12)
+        hard = torch.nn.functional.one_hot(best, K).float()
+        msk = (torch.where(hard_tex[:, None], hard, soft) if hard_tex is not None else soft) * has[:, None]
+        dmsk = None
+        if DETAIL_LEVELS > 0:
+            sharp = (Wst / Wst.max(1, keepdim=True).values.clamp(min=1e-12)) ** DETAIL_POW
+            sharp = sharp / sharp.sum(1, keepdim=True).clamp(min=1e-12)
+            dmsk = (torch.where(hard_tex[:, None], hard, sharp) if hard_tex is not None else sharp) * has[:, None]
+            del sharp
+        del soft, hard
     # 4096 dokuda maskeler 2048'de tutulur (dusuk frekansli; K x 4096^2 float bellegi asiyordu)
     MS = S // 2 if S > 2048 else S
 
@@ -432,15 +584,6 @@ def bake_texture(verts: np.ndarray, faces: np.ndarray, uv: UVCache, views: list[
     if MS != S:
         anywin = _up(anywin, (S, S))
     torch.cuda.empty_cache() if dev.type == "cuda" else None
-    # her goruntunun UV gorseli kendi bosluklarini push-pull ile doldurur (fp16 saklanir; bellek)
-    imgs = torch.empty(K, 3, S, S, device=dev, dtype=torch.float16)
-    for k in range(K):
-        ik = torch.zeros(3, S * S, device=dev)
-        wk = torch.zeros(1, S * S, device=dev)
-        ik[:, vidx] = Cst[:, k].T
-        wk[0, vidx] = (Wst[:, k] > 1e-4).float()
-        imgs[k] = push_pull_t(ik.view(1, 3, S, S), wk.view(1, 1, S, S))[0].half()
-        del ik, wk
     tex = torch.cat([multiband(imgs[:, c:c + 1].float(), masks, 6, dmasks, DETAIL_LEVELS) for c in range(3)], 0)   # (3,S,S)
     conf = anywin[0, 0]
 

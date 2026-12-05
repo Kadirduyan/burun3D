@@ -31,9 +31,15 @@ def view_camera(verts: np.ndarray, view: str, size: int = 768, fov_m: float = 0.
 
 
 def render(verts: np.ndarray, faces: np.ndarray, vt: np.ndarray, ft: np.ndarray, tex_bgr: np.ndarray,
-           cam: Camera, bg: int = 245, shade: float = 0.25) -> np.ndarray:
-    H, W = cam.height, cam.width
+           cam: Camera, bg: int = 245, shade: float = 0.25, crop=None, zoom: float = 1.0) -> np.ndarray:
+    """crop=(x0, y0, w, h) kamera pikselinde: yalniz o kutu, zoom kat buyutulmus (yakin plan, ucuz)."""
     p2, z = cam.project(verts)
+    if crop is not None:
+        x0, y0, cw, ch = crop
+        p2 = (p2 - np.array([x0, y0])) * zoom
+        W, H = int(round(cw * zoom)), int(round(ch * zoom))
+    else:
+        H, W = cam.height, cam.width
     fid, bary, _ = rasterize(p2, z, faces, H, W)
     img = np.full((H, W, 3), bg, np.uint8)
     m = fid >= 0
