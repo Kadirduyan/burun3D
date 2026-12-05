@@ -293,3 +293,9 @@ render'ın örtüşme gürültüsünü keskinlik sayıp 3–10 veriyordu).
   Teşhis: hata simetri değil; delik terimi boşluğun içindeki küçük üçgenleri büzüyor, uzunluk (±5 mm) ve kolumella
   (±3 mm) uçlarında bunlar ters dönüyor. Sonraki yol: delik bölgesine ayrı, güçlü kenar-uzunluğu/alan koruma
   düzenlemesi ya da araç ağırlıklarında boşluk köşelerinin sıfırlanması.
+- **İkinci onarım denemesi (02:41–02:58):** delik terimi açıkken aktif bölgede kenar uzunluğu (ağırlık 20) + üçgen yönü
+  (60°'den fazla dönen üçgene ceza, 50) korunur; final simetrikleştirme kapatıldı (`BURUN3D_NOSTRIL_SYMFIX`).
+  Kişi 1: 12 araç **TAMAM**, delik hatası 34/43 → 13/21 px. Kişi 2: uzunluk +5 mm'de **2 ters üçgen** (delik
+  hatası 10 → 8 px); kenar 80 / yön 200 ile de aynı. Varsayılan kapalı kalıyor; açmak: `BURUN3D_NOSTRIL_W=2000`.
+- Süre notu: aynı kodla Kişi 1 33,2 → 40,4 s ölçüldü; artış CPU aşamalarında (doku 8,7 → 11,8 s, doğrulama 5,4 →
+  7,6 s), GPU boşta. Makine yükü/ısıl durum; sunum öncesi şarja takılı, diğer uygulamalar kapalı ölçülmeli.

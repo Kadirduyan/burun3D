@@ -35,6 +35,8 @@ NOSTRIL_W = float(_os.environ.get("BURUN3D_NOSTRIL_W", 0.0))   # VARSAYILAN KAPA
 # 12 arac testinde uzunluk/kolumella ters ucgen + simetri 0,44 mm (docs/notlar.md). Acmak icin 2000.
 NOSTRIL_YAW = 25.0
 NOSTRIL_SYM = float(_os.environ.get("BURUN3D_NOSTRIL_SYM", 0.3))
+NOSTRIL_EDGE = float(_os.environ.get("BURUN3D_NOSTRIL_EDGE", 20.0))
+NOSTRIL_ORIENT = float(_os.environ.get("BURUN3D_NOSTRIL_ORIENT", 50.0))
 NOSTRIL_ROI = [48, 64, 98, 97, 2, 326, 327, 294, 278, 4, 1, 115, 344, 219, 439]
 
 
@@ -271,6 +273,15 @@ def refine_nose(verts: np.ndarray, faces: np.ndarray, masks: dict[str, np.ndarra
     flip = torch.tensor([-1.0, 1.0, 1.0], device=dev)
     mid_nose_t = torch.tensor(mid_nose, device=dev)
 
+    # burun deligi terimi acikken: aktif bolgede kenar uzunlugu ve ucgen yonu korunur (bosluk icindeki kucuk
+    # ucgenler buzulup arac uclarinda ters donmesin)
+    if nos_terms:
+        Eg = torch.tensor(E_np, device=dev)
+        L0 = (V0[Eg[:, 0]] - V0[Eg[:, 1]]).norm(dim=1).clamp(min=0.05 * MM)
+        Fa = torch.tensor(faces[np.isin(faces, act).any(1)], device=dev)
+        def _n(X):
+            return torch.cross(X[Fa[:, 1]] - X[Fa[:, 0]], X[Fa[:, 2]] - X[Fa[:, 0]], dim=1)
+        N0 = Fnn.normalize(_n(V0), dim=1)
     opt = torch.optim.Adam([delta], lr=2e-4)
     losses = {}
     for i in range(iters):
@@ -314,6 +325,13 @@ def refine_nose(verts: np.ndarray, faces: np.ndarray, masks: dict[str, np.ndarra
         mag = D.pow(2).sum(1).mean() / (MM * MM)
         # burun deligi terimi taraf taraf ceker: simetri daha guclu (araclarin ayna esleri ve ters ucgen testi)
         total = total + 0.5 * lap + (NOSTRIL_SYM if nos_terms else 0.02) * sym + 0.005 * mag
+        if nos_terms:
+            Lc = (V[Eg[:, 0]] - V[Eg[:, 1]]).norm(dim=1)
+            edge = ((Lc - L0) / L0).pow(2).mean()
+            Nc = Fnn.normalize(_n(V), dim=1)
+            orient = torch.relu(0.5 - (Nc * N0).sum(1)).pow(2).mean()     # 60 dereceden fazla donen ucgen
+            total = total + NOSTRIL_EDGE * edge + NOSTRIL_ORIENT * orient
+            losses["edge"] = float(edge.detach()); losses["orient"] = float(orient.detach())
         total.backward()
         opt.step()
         with torch.no_grad():  # emniyet: en fazla max_shift_mm
@@ -321,7 +339,7 @@ def refine_nose(verts: np.ndarray, faces: np.ndarray, masks: dict[str, np.ndarra
             delta.mul_(torch.clamp(max_shift_mm * MM / (n + 1e-12), max=1.0))
     losses.update({"laplacian": float(lap), "symmetry": float(sym)})
     with torch.no_grad():
-        if nos_terms:
+        if nos_terms and _os.environ.get("BURUN3D_NOSTRIL_SYMFIX"):
             # burun deligi terimi taraf taraf ceker: son yer degistirme ayna esleriyle simetriklestirilir
             # (araclarin ayna testi + ters ucgen; delik konumu her iki tarafta ortalama duzelir)
             Dw = delta * w_t
