@@ -166,6 +166,9 @@ button { font: inherit; color: inherit; }
 }
 @media (max-width: 640px) {
   .topbar { flex-wrap: wrap; gap: 8px; padding: 8px 12px; }
+  .topbar .brand { flex: 1; }
+  .topbar .tabs { order: 3; flex: 1 0 100%; max-width: 100%; flex-wrap: nowrap; overflow-x: auto; }
+  .topbar .tabs button { white-space: nowrap; padding: 6px 10px; flex: 1 0 auto; }
   .screen { padding: 12px; }
   .zones { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .zone { min-height: 210px; }

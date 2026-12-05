@@ -64,6 +64,7 @@ class ViewObs:
     mask: Optional[np.ndarray] = field(default=None, repr=False)    # kisi siluet maskesi (uint8)
     valid: Optional[np.ndarray] = field(default=None, repr=False)   # dokuya renk verebilecek pikseller
     focal35: Optional[float] = None   # EXIF 35 mm esdeger odak (yoksa PHONE_F35 ile baslanir, fit optimize eder)
+    cat: Optional[np.ndarray] = field(default=None, repr=False)     # segmentasyon siniflari (kulak oturtma)
 
 
 @dataclass

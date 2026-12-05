@@ -9,6 +9,7 @@ FLAME albedo/doku uzayi KULLANILMAZ (NC lisans).
 """
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,8 +25,14 @@ ZBUF_SIDE = 1024        # gorunurluk icin derinlik haritasi cozunurlugu
 COS_POW = 4.0
 DEPTH_TOL = 0.004       # m, genel (kavisli boyunda 1,5 mm gorunurlugu ucgen ucgen kesip yama birakti)
 DEPTH_TOL_HARD = 0.0015 # m, kulak + sac derisi (4 mm'de kulak arkasi 'hayalet kulak' aliyordu)
-FACE_SOFT_POW = 2.0     # yuz bolgesi harmanlama agirligi W^p (eski ortalama ile ayni keskinlik)
+FACE_SOFT_POW = 2.0     # yuz bolgesi harmanlama agirligi W^p: kaba bantlar (renk/aydinlatma gecisi)
+DETAIL_POW = 6.0        # ince bantlar (gozenek, sakal, kirpik): neredeyse yalniz en iyi goruntu; goruntuler
+                        # arasi 1-2 piksellik kaymalar ortalaninca ayrinti siliniyordu (bulaniklik)
+DETAIL_LEVELS = 0       # en ince kac Laplacian bandi DETAIL_POW maskesiyle
 LOCAL_COLOR_RES = 48    # video yerel renk duzeltme haritasi cozunurlugu (alcak frekans)
+HOLE_FILL_SKIN = 0.12    # ten boslugunda duz dolgu rengine gecis mesafesi (doku kenarinin orani)
+HAIR_VOTE = True        # sac/ten segmentasyon oylamasi
+VIDEO_HARD_PENALTY = 2.5  # tek-goruntu bolgesinde video agirligi bu kadar bolunur (secim icin)
 COS_MIN = 0.3           # siyirma acisi: bundan kucuk texeller dislanir
 MASK_ERODE_FRAC = 0.006   # segmentasyon maskesi asindirma (uzun kenarin orani; 4032 px -> 24 px; yaka sizmasi)
 EDGE_FEATHER_PX = 12.0  # (ZBUF_SIDE olceginde) siluet kenarindan bu kadar iceride tam agirlik
@@ -38,6 +45,7 @@ class TexView:
     camera: Camera
     valid_mask: Optional[np.ndarray] = None   # (H,W) uint8: renk alinabilir pikseller (segmentasyon)
     bias: float = 1.0            # on goruntu biraz tercih edilir
+    hair_mask: Optional[np.ndarray] = None    # (H,W) uint8: segmentasyon sac sinifi (sac/ten oylamasi)
 
 
 @dataclass
@@ -53,13 +61,89 @@ def _uv_hash(vt: np.ndarray, ft: np.ndarray) -> str:
     return hashlib.sha1(np.ascontiguousarray(vt, np.float32).tobytes() + np.ascontiguousarray(ft, np.int64).tobytes()).hexdigest()[:16]
 
 
+UV_GUTTER_PX = 12         # ada kenari: bu kadar piksel disaridaki texeller en yakin ucgene (kenarda) atanir
+UV_CACHE_VERSION = "g12"
+
+
+def _closest_on_tris(P: np.ndarray, A: np.ndarray, B: np.ndarray, C: np.ndarray):
+    """Noktalarin (N,2) ucgenler (N,2 x3) uzerindeki en yakin noktasi: (uzaklik, bary (N,3)). Ericson 5.1.5."""
+    ab, ac, ap = B - A, C - A, P - A
+    d1, d2 = (ab * ap).sum(1), (ac * ap).sum(1)
+    bp = P - B
+    d3, d4 = (ab * bp).sum(1), (ac * bp).sum(1)
+    cp = P - C
+    d5, d6 = (ab * cp).sum(1), (ac * cp).sum(1)
+    va = d3 * d6 - d5 * d4
+    vb = d5 * d2 - d1 * d6
+    vc = d1 * d4 - d3 * d2
+    eps = 1e-12
+    n = len(P)
+    bary = np.zeros((n, 3))
+    den = va + vb + vc
+    v = vb / np.where(np.abs(den) < eps, eps, den)
+    w = vc / np.where(np.abs(den) < eps, eps, den)
+    bary[:] = np.stack([1 - v - w, v, w], 1)                                   # ic bolge
+    r = (vc <= 0) & (d1 >= 0) & (d3 <= 0)                                     # AB kenari
+    t = d1 / np.where(np.abs(d1 - d3) < eps, eps, d1 - d3)
+    bary[r] = np.stack([1 - t[r], t[r], 0 * t[r]], 1)
+    r = (vb <= 0) & (d2 >= 0) & (d6 <= 0)                                     # AC kenari
+    t = d2 / np.where(np.abs(d2 - d6) < eps, eps, d2 - d6)
+    bary[r] = np.stack([1 - t[r], 0 * t[r], t[r]], 1)
+    r = (va <= 0) & ((d4 - d3) >= 0) & ((d5 - d6) >= 0)                       # BC kenari
+    t = (d4 - d3) / np.where(np.abs((d4 - d3) + (d5 - d6)) < eps, eps, (d4 - d3) + (d5 - d6))
+    bary[r] = np.stack([0 * t[r], 1 - t[r], t[r]], 1)
+    for k, m in enumerate(((d1 <= 0) & (d2 <= 0), (d3 >= 0) & (d4 <= d3), (d6 >= 0) & (d5 <= d6))):   # koseler
+        e = np.zeros(3); e[k] = 1
+        bary[m] = e
+    bary = np.clip(bary, 0, 1)
+    bary /= bary.sum(1, keepdims=True).clip(min=eps)
+    Q = bary[:, :1] * A + bary[:, 1:2] * B + bary[:, 2:] * C
+    return np.linalg.norm(P - Q, axis=1), bary
+
+
+def dilate_uv(face_id: np.ndarray, bary: np.ndarray, vt: np.ndarray, ft: np.ndarray, size: int,
+              radius: int = UV_GUTTER_PX):
+    """Ada disindaki kenar texellerini (radius px) en yakin ucgene ata. 3B'de buyuk ama UV'de 1 pikselden ince
+    (igne) ucgenler hic texel almiyor, rengi ada disi dolgudan (ten) geliyordu: sakakta acik renkli serit."""
+    from scipy.spatial import cKDTree
+
+    cov = (face_id >= 0).astype(np.uint8)
+    dist = cv2.distanceTransform(1 - cov, cv2.DIST_L2, 3)
+    ys, xs = np.nonzero((cov == 0) & (dist <= radius))
+    if len(xs) == 0:
+        return face_id, bary
+    p2 = np.stack([vt[:, 0] * size - 0.5, (1.0 - vt[:, 1]) * size - 0.5], 1)
+    T = p2[ft]                                           # (F,3,2)
+    cen = T.mean(1)
+    rad = np.linalg.norm(T - cen[:, None], axis=2).max(1)
+    tree = cKDTree(cen)
+    P = np.stack([xs, ys], 1).astype(np.float64)
+    K = 12
+    _, cand = tree.query(P, k=K)
+    best_d = np.full(len(P), np.inf)
+    best_f = np.full(len(P), -1)
+    best_b = np.zeros((len(P), 3))
+    for j in range(K):
+        f = cand[:, j]
+        d, b = _closest_on_tris(P, T[f, 0], T[f, 1], T[f, 2])
+        better = d < best_d
+        best_d[better], best_f[better], best_b[better] = d[better], f[better], b[better]
+    ok = best_d <= radius + 0.5
+    face_id = face_id.copy()
+    bary = bary.copy()
+    face_id[ys[ok], xs[ok]] = best_f[ok]
+    bary[ys[ok], xs[ok]] = best_b[ok].astype(bary.dtype)
+    return face_id, bary
+
+
 def uv_cache(vt: np.ndarray, ft: np.ndarray, size: int, cache_path: Optional[Path] = None) -> UVCache:
-    h = _uv_hash(vt, ft)
+    h = _uv_hash(vt, ft) + UV_CACHE_VERSION
     if cache_path is not None and cache_path.exists():
         d = np.load(cache_path)
         if int(d["size"]) == size and d["face_id"].shape == (size, size) and str(d.get("uv_hash", "")) == h:
             return UVCache(size, d["face_id"], d["bary"])
     face_id, bary = rasterize_uv(vt, ft, size)
+    face_id, bary = dilate_uv(face_id, bary, vt, ft, size)
     face_id = face_id.astype(np.int32)
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -137,18 +221,27 @@ def push_pull_t(img, w):
     return filled
 
 
-def multiband(imgs, masks, n_levels: int = 6):
-    """Burt-Adelson: imgs (K,3,H,W) (bosluklari dolu), masks (K,1,H,W) toplami 1 (kazanan maskeleri)."""
+def multiband(imgs, masks, n_levels: int = 6, detail_masks=None, detail_levels: int = 0):
+    """Burt-Adelson: imgs (K,3,H,W) (bosluklari dolu), masks (K,1,H,W) toplami 1 (kazanan maskeleri).
+    detail_masks: en ince detail_levels bantta kullanilacak keskin maskeler (ayni boyut)."""
     out = None
     gi, gm = imgs, masks
+    gd = detail_masks
     lap_bands = []
-    for _ in range(n_levels):
+    for lv in range(n_levels):
         nxt = _down(gi)
-        lap_bands.append((gi - _up(nxt, gi.shape[-2:]), gm))
-        gi, gm = nxt, _down(gm)
+        use = gd if (gd is not None and lv < detail_levels) else gm
+        lap_bands.append((gi - _up(nxt, gi.shape[-2:]), use))
+        gi = nxt
+        if gm.shape[-1] > gi.shape[-1]:   # maske yarim cozunurlukte verildiyse (4096 doku) ilk seviyede ayni kalir
+            gm = _down(gm)
+        if gd is not None and lv + 1 < detail_levels:
+            gd = _down(gd)
     base = (gi * gm).sum(0, keepdim=True) / gm.sum(0, keepdim=True).clamp(min=1e-6)
     out = base
     for lap, m in reversed(lap_bands):
+        if m.shape[-2:] != lap.shape[-2:]:
+            m = _up(m, lap.shape[-2:])
         band = (lap * m).sum(0, keepdim=True) / m.sum(0, keepdim=True).clamp(min=1e-6)
         out = _up(out, lap.shape[-2:]) + band
     return out[0]
@@ -156,8 +249,8 @@ def multiband(imgs, masks, n_levels: int = 6):
 
 def bake_texture(verts: np.ndarray, faces: np.ndarray, uv: UVCache, views: list[TexView],
                  ref_view: str = "front", skin_region: Optional[np.ndarray] = None,
-                 hair_region: Optional[np.ndarray] = None, hard_region: Optional[np.ndarray] = None
-                 ) -> tuple[np.ndarray, dict]:
+                 hair_region: Optional[np.ndarray] = None, hard_region: Optional[np.ndarray] = None,
+                 ref_only: Optional[np.ndarray] = None) -> tuple[np.ndarray, dict]:
     """Donus: doku (size,size,3) BGR uint8, istatistikler. Kose maskeleri (bool): skin_region (ten rengi),
     hair_region (sac rengi dolgu), hard_region (yalniz en iyi goruntu: kulak + sac derisi)."""
     torch, dev = _tdev()
@@ -179,12 +272,15 @@ def bake_texture(verts: np.ndarray, faces: np.ndarray, uv: UVCache, views: list[
     if skin_region is not None:
         face_tex = torch.tensor(skin_region, device=dev)[tri].all(1)
     hair_tex = torch.tensor(hair_region, device=dev)[tri].all(1) if hair_region is not None else None
+    # dolgu bolgesi: kosesinden biri sac derisindeyse sac rengi (sinir ucgenleri ten rengi alip sakakta
+    # UV dikisi boyunca acik renkli serit birakiyordu)
+    hair_fill = torch.tensor(hair_region, device=dev)[tri].any(1) if hair_region is not None else None
     hard_tex = torch.tensor(hard_region, device=dev)[tri].any(1) if hard_region is not None else None
 
     tol = torch.full((len(b),), DEPTH_TOL, device=dev)
     if hard_tex is not None:
         tol[hard_tex] = DEPTH_TOL_HARD
-    names, cols, wts, stats = [], [], [], {}
+    names, cols, wts, hairs, stats = [], [], [], [], {}
     for v in views:
         cam = v.camera
         H, W = v.image.shape[:2]
@@ -218,10 +314,48 @@ def bake_texture(verts: np.ndarray, faces: np.ndarray, uv: UVCache, views: list[
             em_t = torch.tensor(em, device=dev).float()[None, None]
             mv = F.grid_sample(em_t, grid, mode="nearest", align_corners=True)[0, 0, 0]
             w = w * (mv > 0.5)
+        if os.environ.get("BURUN3D_TEXPROBE"):
+            for xy in os.environ["BURUN3D_TEXPROBE"].split(";"):
+                px, py = map(int, xy.split(","))
+                j = int(np.searchsorted(np.flatnonzero(valid), py * size + px))
+                emv = float(mv[j]) if v.valid_mask is not None else -1
+                print(f"PROBE {v.name:8s} ({px},{py}) cos {float(cos[j]):.2f} vis {bool(visible[j])} "
+                      f"inside {bool(inside[j])} z-zbuf {float(z[j] - zbuf_t[yi[j], xi[j]]) * 1000:.1f}mm "
+                      f"edge {float(edge_dt[yi[j], xi[j]]):.0f} mask {emv} w {float(w[j]):.4f}")
+        if v.hair_mask is not None:
+            hm_t = torch.tensor(v.hair_mask, device=dev).float()[None, None]
+            hairs.append(F.grid_sample(hm_t, grid, mode="nearest", align_corners=True)[0, 0, 0])
+        else:
+            hairs.append(None)
         names.append(v.name); cols.append(col); wts.append(w)
         stats[v.name] = {"texels": int((w > 0.05).sum())}
     Wst = torch.stack(wts, 1)                                     # (M,K)
     Cst = torch.stack(cols, 1)                                    # (M,K,3)
+
+    # ---- sac/ten oylamasi: goruntuler bir texel icin "sac" / "ten" konusunda anlasmazsa (kafa geometrisindeki
+    #      birkac mm kayma) agirlikli cogunluk kazanir, azinlik goruntuler o texele renk vermez. Saca ten yazilmaz.
+    if HAIR_VOTE and all(h is not None for h in hairs):
+        Hst = torch.stack(hairs, 1)                               # (M,K) 0/1
+        sw = Wst.sum(1).clamp(min=1e-12)
+        hairness = (Wst * Hst).sum(1) / sw
+        is_hair = hairness >= 0.5
+        agree = torch.where(is_hair[:, None], Hst, 1.0 - Hst)
+        changed = ((Wst > 1e-4) & (agree < 0.5)).any(1)
+        Wst = Wst * agree
+        stats["hair_vote_changed"] = int(changed.sum())
+        del Hst, agree
+
+    # ---- goz/kas/goz kapagi: YALNIZ referans (on) foto; kose agirligi ref_only (0..1, kenarda yumusak gecis).
+    #      45 derece goruntuler karisinca gozler kucuk/uykulu/bulanik, kaslar soluk cikiyordu.
+    ref_i = names.index(ref_view) if ref_view in names else None
+    if ref_only is not None and ref_i is not None:
+        e = (torch.tensor(ref_only, device=dev, dtype=torch.float32)[tri] * b).sum(1)
+        e = e * (Wst[:, ref_i] > 0.02)                     # on foto gormuyorsa eski davranis
+        keep = torch.ones_like(Wst)
+        keep = keep * (1 - e[:, None])
+        keep[:, ref_i] = 1.0
+        Wst = Wst * keep
+        stats["ref_only_texels"] = int((e > 0.5).sum())
 
     # ---- fotograflar arasi renk esitleme (referans: on foto), ortusme bolgesinde kanal ortalama/std
     ref = names.index(ref_view) if ref_view in names else int(Wst.sum(0).argmax())
@@ -264,22 +398,40 @@ def bake_texture(verts: np.ndarray, faces: np.ndarray, uv: UVCache, views: list[
     # ---- harmanlama maskeleri: yuzde yumusak (W^2, goruntuler arasi kucuk kaymalar sert gecis yapmasin),
     #      kulak ve sac derisinde yalniz EN IYI goruntu (hayalet kulak/cift kontur olmasin)
     K = len(names)
-    best = Wst.argmax(1)
+    # tek-goruntu (kulak/sac) bolgesinde FOTO oncelikli: video karesi ancak fotolardan belirgin iyiyse secilir.
+    # (Kisi 2 sakak: video0 0,58 > sol profil 0,50 -> dusuk cozunurluklu, farkli pozlu kama; komsular fotodan)
+    vid_cols = torch.tensor([n.startswith("video") for n in names], device=dev)
+    best = (Wst * torch.where(vid_cols, 1.0 / VIDEO_HARD_PENALTY, 1.0)[None]).argmax(1)
     has = Wst.max(1).values > 1e-4
     soft = Wst ** FACE_SOFT_POW
     soft = soft / soft.sum(1, keepdim=True).clamp(min=1e-12)
     hard = torch.nn.functional.one_hot(best, K).float()
-    if hard_tex is not None:
-        msk = torch.where(hard_tex[:, None], hard, soft) * has[:, None]
-    else:
-        msk = soft * has[:, None]
-    masks = torch.zeros(K, 1, S * S, device=dev)
-    masks[:, 0, vidx] = msk.T
-    masks = masks.view(K, 1, S, S)
-    anywin = masks.sum(0, keepdim=True)
-    masks = push_pull_t(masks.permute(1, 0, 2, 3), anywin.clamp(0, 1)).permute(1, 0, 2, 3)
-    masks = masks / masks.sum(0, keepdim=True).clamp(min=1e-6)
-    del soft, hard, msk
+    msk = (torch.where(hard_tex[:, None], hard, soft) if hard_tex is not None else soft) * has[:, None]
+    dmsk = None
+    if DETAIL_LEVELS > 0:
+        sharp = (Wst / Wst.max(1, keepdim=True).values.clamp(min=1e-12)) ** DETAIL_POW   # alt tasma olmasin
+        sharp = sharp / sharp.sum(1, keepdim=True).clamp(min=1e-12)
+        dmsk = (torch.where(hard_tex[:, None], hard, sharp) if hard_tex is not None else sharp) * has[:, None]
+        del sharp
+    del soft, hard
+    # 4096 dokuda maskeler 2048'de tutulur (dusuk frekansli; K x 4096^2 float bellegi asiyordu)
+    MS = S // 2 if S > 2048 else S
+
+    def to_uv(m):
+        mm = torch.zeros(K, 1, S * S, device=dev)
+        mm[:, 0, vidx] = m.T
+        mm = mm.view(K, 1, S, S)
+        if MS != S:
+            mm = F.avg_pool2d(mm, 2)
+        aw = mm.sum(0, keepdim=True).clamp(0, 1)
+        mm = push_pull_t(mm.permute(1, 0, 2, 3), (aw > 1e-4).float()).permute(1, 0, 2, 3)
+        return mm / mm.sum(0, keepdim=True).clamp(min=1e-6), aw
+    masks, anywin = to_uv(msk)
+    dmasks = to_uv(dmsk)[0] if dmsk is not None else None
+    del msk, dmsk
+    if MS != S:
+        anywin = _up(anywin, (S, S))
+    torch.cuda.empty_cache() if dev.type == "cuda" else None
     # her goruntunun UV gorseli kendi bosluklarini push-pull ile doldurur (fp16 saklanir; bellek)
     imgs = torch.empty(K, 3, S, S, device=dev, dtype=torch.float16)
     for k in range(K):
@@ -289,7 +441,7 @@ def bake_texture(verts: np.ndarray, faces: np.ndarray, uv: UVCache, views: list[
         wk[0, vidx] = (Wst[:, k] > 1e-4).float()
         imgs[k] = push_pull_t(ik.view(1, 3, S, S), wk.view(1, 1, S, S))[0].half()
         del ik, wk
-    tex = torch.cat([multiband(imgs[:, c:c + 1].float(), masks, n_levels=6) for c in range(3)], 0)   # (3,S,S)
+    tex = torch.cat([multiband(imgs[:, c:c + 1].float(), masks, 6, dmasks, DETAIL_LEVELS) for c in range(3)], 0)   # (3,S,S)
     conf = anywin[0, 0]
 
     # ---- bosluk rengi: sac derisi -> sac medyani, diger -> ten medyani
@@ -304,16 +456,20 @@ def bake_texture(verts: np.ndarray, faces: np.ndarray, uv: UVCache, views: list[
     fillc = skin[:, None].expand(3, S * S).clone()
     if hair is not None:
         hreg = torch.zeros(S * S, device=dev, dtype=torch.bool)
-        hreg[vidx[hair_tex]] = True
+        hreg[vidx[hair_fill]] = True
         fillc[:, hreg] = hair[:, None]
     hole = (conf < 0.5).view(-1)
     # gorulmeyen bolge: komsudan uzaklastikca dolgu rengine
     holes_np = hole.view(S, S).cpu().numpy().astype(np.uint8)
     dist = torch.tensor(cv2.distanceTransform(holes_np, cv2.DIST_L2, 3), device=dev).view(-1)
-    a = (dist / (S * 0.02)).clamp(0, 1) * hole
+    # sac derisi: kisa mesafede sac rengine; ten (cene alti, boyun, ense): komsu gercek renk push-pull ile yayilir,
+    # duz ten medyanina ancak cok uzakta gecer (cene altinda acik renkli bulanik dikdortgen birakiyordu)
+    far = torch.full_like(dist, S * HOLE_FILL_SKIN)
+    if hair is not None:
+        far[hreg] = S * 0.02
+    a = (dist / far).clamp(0, 1) * hole
     tex_flat = tex_flat * (1 - a) + fillc * a
     out = tex_flat.view(3, S, S).permute(1, 2, 0).clamp(0, 255).byte().cpu().numpy()
-    import os
     if os.environ.get("BURUN3D_TEXDEBUG"):
         dbg = np.zeros((S * S, 3), np.uint8)
         pal = np.array([[0, 0, 255], [0, 255, 0], [255, 0, 0], [0, 255, 255], [255, 0, 255], [255, 255, 0],
@@ -324,6 +480,7 @@ def bake_texture(verts: np.ndarray, faces: np.ndarray, uv: UVCache, views: list[
         cv2.imwrite(os.environ["BURUN3D_TEXDEBUG"], dbg.reshape(S, S, 3))
         stats["debug_names"] = names
     stats["coverage"] = float(has.float().mean())
+    stats["hole_texels"] = int(hole.sum())
     stats["skin_bgr"] = [round(float(x), 1) for x in skin]
     stats["hair_bgr"] = None if hair is None else [round(float(x), 1) for x in hair]
     stats["winner_share"] = {n: round(float(((best == k) & has).float().mean()), 3) for k, n in enumerate(names)}

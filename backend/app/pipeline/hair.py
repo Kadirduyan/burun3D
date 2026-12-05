@@ -24,7 +24,8 @@ from .fit import ViewObs
 from .export import vertex_normals as vertex_normals_np
 
 MM = 0.001
-H_MIN, H_MAX = -15 * MM, 30 * MM   # kafa arkasi FLAME derinliginden kisa olabilir (Kisi 1 profil: ~1,5 cm tasma)
+H_MIN, H_MAX = -25 * MM, 50 * MM   # on fotodaki kabarik sac (~3-5 cm); -40 profilde fark etmedi
+HAIR_LAP = 0.03
 FALLOFF = 15 * MM     # sac derisi sinirindan iceri yumusak gecis
 
 
@@ -49,7 +50,7 @@ def _sample(img_t, uv_px, W, H):
 
 
 def fit_hair(verts: np.ndarray, faces: np.ndarray, masks: dict, views: list[ViewObs], cameras: dict[str, Camera],
-             iters: int = 150, max_side: int = 640) -> HairFitResult:
+             iters: int = 300, max_side: int = 640) -> HairFitResult:
     t0 = time.perf_counter()
     scalp = np.asarray(masks["scalp"])
     protect = np.zeros(len(verts), bool)
@@ -119,7 +120,7 @@ def fit_hair(verts: np.ndarray, faces: np.ndarray, masks: dict, views: list[View
         tot = tot / len(terms)
         hp = torch.cat([h * w, torch.zeros(1)])
         lap = (hp[E[:, 0]] - hp[E[:, 1]]).pow(2).mean() / (MM * MM)
-        loss = 3000.0 * tot + 0.3 * lap + 1e-4 * (h / MM).pow(2).mean()
+        loss = 3000.0 * tot + HAIR_LAP * lap + 1e-4 * (h / MM).pow(2).mean()
         loss.backward()
         opt.step()
         with torch.no_grad():

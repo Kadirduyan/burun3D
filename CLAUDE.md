@@ -86,8 +86,15 @@ PyTorch, OpenCV, NumPy, SciPy, trimesh, FastAPI, Three.js: BSD/Apache/MIT.
   - [x] GPU doku v2 (çok bantlı, maske aşındırma, kulakta tek görüntü), saç hacmi (hair.py), profil kamera bandı,
         anatomik ölçüm noktaları (nose/profile.py; `tools\profile_all.sh`), vektörel fit: Kişi 1 20,6 s, Kişi 2 19,2 s,
         tepe VRAM 5,47 GB; `python tools\test_step3.py` 32/32. Ayrıntı docs/notlar.md
-- [ ] Faz 2 (→ ~02:00): burun ince ayar, VGGT + video, dikişsiz doku, 12 araç, undo/reset.
-- [ ] Faz 3 (→ ~07:30): 6 görünüm, yan yana, perde, ölçüm, fark haritası, pafta, kuyruk, responsive.
+  - [x] Kulak oturtma (ears.py, saç sınırına), ön bölge TEK UV adası (yüz+alın+ön saç+şakak; dikiş kafa arkasında,
+        eski UV: assets/flame/flame_uv_v1_backup.npz), 12 px ada kenarı, saç/ten segmentasyon oylaması, göz bölgesi
+        yalnız ön foto, görülmeyen ten komşu renkle, boyun kesimi (GLB), saç −25/+50 mm. Kişi 1 24,9 s / Kişi 2 24,1 s,
+        tepe VRAM 5,52 GB, baş IoU 0,87/0,90. Ayrıntı ve reddedilenler: docs/notlar.md
+- [x] Faz 2: burun ince ayar, VGGT + video, dikişsiz doku, 12 araç, undo/reset.
+- [x] Faz 3: F1–F19 denetimi (5 Aralık 22:20). 12 araç `python tools	est_tools.py <oturum>` 52/52 oturum TAMAM
+      (yerel ters-üçgen güvenlik ağı regions._unflip); kuyruk Kişi 1→2→3 tek tık (her oturumda GLB+meta+changes+pafta);
+      F18 sayaç iş bitince durur; F19 mobil üst bant düzeltildi. Sınırlar: baş IoU < 0,95 (profilde kafa arkası),
+      çene altı hiç görünmüyor (bulanık dolgu), göz kapağı geometrisi ayarlanmadı.
 - [ ] Faz 4 (→ 12:30): hız benchmark, GLB doğrulama, README, sunum, OBS provası, `git tag v1.0`.
 
 ## Çalışma kuralları

@@ -16,6 +16,7 @@ const persons = [1, 2, 3].map((n) => ({
   t0: null, t1: null, values: null, history: [],
 }));
 let active = persons[0];
+window.burun3d = { viewer: null, persons };  // konsoldan dogrulama icin (model acilinca viewer eklenir)
 let viewer = null;
 let checkTimer = null;
 let checkSeq = 0;
@@ -237,6 +238,8 @@ async function poll(p) {
     p.serverElapsed = j.elapsed_s;
     p.result = j.result;
     if (j.status === "done") {
+      // F18: sure model hazir oldugu anda durur (kuyrukta arka planda biten kisi, sekmesi acilana kadar sayiyordu)
+      if (p.t0 && !p.t1) p.t1 = performance.now();
       p.session = j.session;
       p.values = null; p.history = [];
       renderTabs();

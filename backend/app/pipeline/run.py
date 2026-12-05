@@ -22,9 +22,23 @@ from .flame import FLAME, find_flame_files, landmarks_3d, load_embedding, load_m
 
 log = logging.getLogger("burun3d.pipeline")
 TEX_SIZE = 2048
+EYE_FRONT_FALLOFF = 0.008  # m, goz bolgesi (yalniz on foto) kenar gecisi
+NECK_CUT = 0.050        # m, cene altindan
+TEX_SIZE_HI = 4096      # buyuk (orijinal) fotograflarda: 2048 doku burunda ~3,5 texel/mm, 12 MP foto ~9 px/mm
 
 
 class HeadPipeline:
+    def uv_for(self, max_photo_side: int):
+        """Doku boyutu girdi cozunurlugune gore: kucuk (WhatsApp ~1600 px) fotoda 4096 ayrinti eklemez."""
+        # 4096 yalniz elle (BURUN3D_TEX4096=1): 11 goruntuyle 8 GB kartta sunucu acikken bellek yetmedi (10,3 GB),
+        # kucuk fotoda ek ayrinti da yok. Kisi 1 guvencesi icin otomatik gecis kapali.
+        if not os.environ.get("BURUN3D_TEX4096"):
+            return self.uv
+        if self._uv_hi is None:
+            self._uv_hi = texture.uv_cache(self.uvt.vt, self.uvt.ft, TEX_SIZE_HI,
+                                           FLAME_DIR / "cache" / f"uv_raster_{TEX_SIZE_HI}.npz")
+        return self._uv_hi
+
     def __init__(self, device: Optional[str] = None, load_vggt: bool = True):
         import torch
 
@@ -40,6 +54,7 @@ class HeadPipeline:
             # sablonun yuz sirasi farkliysa: FLAME yuzleri, sablondan ft eslenir
             self.uvt = _match_template_faces(self.uvt, self.flame.faces)
         self.uv = texture.uv_cache(self.uvt.vt, self.uvt.ft, TEX_SIZE, FLAME_DIR / "cache" / f"uv_raster_{TEX_SIZE}.npz")
+        self._uv_hi = None
         self.segmenter = seg.Segmenter()
         self.load_s = time.perf_counter() - t
         self.vggt = None
@@ -124,14 +139,14 @@ def run_head(p: HeadPipeline, out_dir: Path, photos: dict, checks: dict, video_f
         cat = p.segmenter.categories(img)
         views.append(fit.ViewObs(name, lm, img.shape[1], img.shape[0], yaw, pitch, 1.0, img,
                                  seg.person_mask(cat), seg.skin_hair_mask(cat),
-                                 (focal35 or {}).get(name)))
+                                 (focal35 or {}).get(name), cat.astype(np.uint8)))
     for k, fr in enumerate(video_frames):
         cat = p.segmenter.categories(fr.image)
         # Video kareleri noktalariyla kalir: ~65 olculen kareler gercekte ~70-75 (tam profil degil); siluet yoluna
         # (aci 85 varsayimi) almak konturu kotulestirdi (Kisi 2: 1.7 -> 5.9 mm). Bkz. docs/notlar.md.
         lm, yaw, pitch = fr.landmarks, fr.yaw, fr.pitch
         v = fit.ViewObs(f"video{k}", lm, fr.image.shape[1], fr.image.shape[0], yaw, pitch, 0.5,
-                        fr.image, seg.person_mask(cat), seg.skin_hair_mask(cat))
+                        fr.image, seg.person_mask(cat), seg.skin_hair_mask(cat), cat=cat.astype(np.uint8))
         views.append(v)
     done("views", t)
 
@@ -189,6 +204,22 @@ def run_head(p: HeadPipeline, out_dir: Path, photos: dict, checks: dict, video_f
         log.exception("burun ince ayari atlandi")
     done("nose", t)
 
+    # ---------------- kulak oturtma (FLAME kulagi gercek kulaktan kayikti: "cam kulak")
+    t = stage("ears", "Kulaklar fotoğraflara oturtuluyor")
+    try:
+        from .ears import fit_ears
+
+        if os.environ.get("BURUN3D_NO_EARS"):
+            raise RuntimeError("BURUN3D_NO_EARS")
+        er = fit_ears(verts, p.masks, views, cams)
+        verts = er.verts
+        info["ear_fit"] = {**er.ears, "elapsed_s": round(er.elapsed_s, 3)}
+    except Exception as e:  # noqa: BLE001
+        info["ear_fit"] = {"skipped": f"{type(e).__name__}: {e}"}
+        if not os.environ.get("BURUN3D_NO_EARS"):
+            log.exception("kulak oturtma atlandi")
+    done("ears", t)
+
     # ---------------- sac hacmi (yalniz sac derisi; yuz/burun/kulak sabit)
     t = stage("hair", "Saç hacmi siluete oturtuluyor")
     try:
@@ -206,6 +237,7 @@ def run_head(p: HeadPipeline, out_dir: Path, photos: dict, checks: dict, video_f
         log.exception("sac hacmi atlandi")
     done("hair", t)
 
+
     # ---------------- hizalama + olcek
     t = stage("align", "Model hizalanıyor")
     al = align_mod.compute_alignment(verts, p.masks)
@@ -219,7 +251,8 @@ def run_head(p: HeadPipeline, out_dir: Path, photos: dict, checks: dict, video_f
     tv = []
     for v in views:
         bias = 1.3 if v.name == "front" else (1.0 if not v.name.startswith("video") else 0.6)
-        tv.append(texture.TexView(v.name, v.image, cams[v.name], v.valid, bias))
+        hm = (v.cat == seg.HAIR).astype(np.uint8) if v.cat is not None else None
+        tv.append(texture.TexView(v.name, v.image, cams[v.name], v.valid, bias, hm))
     face_mask = np.zeros(len(verts), bool)
     face_mask[p.masks.get("face", np.arange(len(verts)))] = True
     hair_mask = None
@@ -237,9 +270,37 @@ def run_head(p: HeadPipeline, out_dir: Path, photos: dict, checks: dict, video_f
         dist, _ = cKDTree(verts[ears]).query(verts)
         hard_mask |= dist < 0.025
         hard_mask[p.masks.get("nose", [])] = False
-    tex, tstats = texture.bake_texture(verts, p.flame.faces, p.uv, tv, "front", face_mask, hair_mask, hard_mask)
+    max_side = max((max(v.image.shape[:2]) for v in views if not v.name.startswith("video")), default=0)
+    ref_only = None
+    eyes = [k for k in ("eye_region", "left_eye_region", "right_eye_region") if k in p.masks]
+    if eyes and not os.environ.get("BURUN3D_NO_EYE_FRONT"):
+        from scipy.spatial import cKDTree
+        from ..nose.regions import smoothstep
+        ev = np.unique(np.concatenate([p.masks[k] for k in eyes]))
+        d, _ = cKDTree(verts[ev]).query(verts)
+        ref_only = 1.0 - smoothstep(d / EYE_FRONT_FALLOFF)
+    # cene alti (asagi bakan, cene hizasindan 40 mm asagiya kadar): sakal tek en iyi (foto oncelikli) goruntuden;
+    # yumusak harmanda goruntuler arasi kayma dalgali koyu bant birakiyordu
+    if "face" in p.masks and os.environ.get("BURUN3D_CHIN_HARD"):   # kapali: SSIM hafif dustu, gorsel kazanc kucuk
+        from .export import vertex_normals as _vn
+        nrm = _vn(verts, p.flame.faces)
+        chin_y = float(verts[p.masks["face"], 1].min())
+        mouth_y = float(verts[p.masks["lips"], 1].min()) if "lips" in p.masks else chin_y + 0.03
+        under = (nrm[:, 1] < -0.35) & (verts[:, 1] < mouth_y - 0.01) & (verts[:, 1] > chin_y - 0.04)
+        hard_mask |= under
+        hard_mask[p.masks.get("lips", [])] = False
+    tex, tstats = texture.bake_texture(verts, p.flame.faces, p.uv_for(max_side), tv, "front", face_mask, hair_mask,
+                                       hard_mask, ref_only)
     info["texture"] = tstats
     done("texture", t)
+
+    # boyun: cene altindan NECK_CUT asagisi kesilir (yaka altinda fotoda hic gorunmuyor, leke/dolgu birakiyordu)
+    faces_out, ft_out = p.flame.faces, p.uvt.ft
+    if "face" in p.masks:
+        chin_y = float(verts[p.masks["face"], 1].min())
+        keep = ~(verts[p.flame.faces, 1] < chin_y - NECK_CUT).all(1)
+        faces_out, ft_out = p.flame.faces[keep], p.uvt.ft[keep]
+        info["neck_cut"] = {"below_chin_mm": NECK_CUT * 1000, "faces_removed": int((~keep).sum())}
 
     # ---------------- kendi kendini dogrulama (her girdi acisindan render + metrikler)
     t = stage("validate", "Model fotoğraflarla karşılaştırılıyor")
@@ -259,7 +320,7 @@ def run_head(p: HeadPipeline, out_dir: Path, photos: dict, checks: dict, video_f
     import cv2
 
     cv2.imencode(".jpg", tex, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tofile(str(out_dir / "texture.jpg"))
-    g = export.write_glb(out_dir / "model.glb", verts, p.flame.faces, p.uvt.vt, p.uvt.ft, tex)
+    g = export.write_glb(out_dir / "model.glb", verts, faces_out, p.uvt.vt, ft_out, tex)
     from ..nose import regions as _rg
     if _rg.TEMPLATE_V is None:
         _rg.set_template(p.flame.v_template.detach().cpu().numpy() if hasattr(p.flame.v_template, "detach")
@@ -299,7 +360,7 @@ def run_head(p: HeadPipeline, out_dir: Path, photos: dict, checks: dict, video_f
 
         k = out_dir.parent.name
         title = f"Burun3D — {k.replace('kisi', 'Kişi ')} — 6 görünüm ({out_dir.name})"
-        info["pafta"] = pafta_mod.write_session_pafta(out_dir, verts, p.flame.faces, p.uvt.vt, p.uvt.ft, tex,
+        info["pafta"] = pafta_mod.write_session_pafta(out_dir, verts, faces_out, p.uvt.vt, ft_out, tex,
                                                       meta["measure"], title)
     except Exception as e:  # noqa: BLE001
         info["pafta"] = {"error": f"{type(e).__name__}: {e}"}

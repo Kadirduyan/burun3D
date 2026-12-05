@@ -164,3 +164,79 @@ Burun kökünün 16 mm çevresi (göz bölgeleri ve göz küreleri sabit, |x| < 
 - Kişi 2: NF farkı 10,4° → 11,1° (düşmedi).
 Geri alındı (`BURUN3D_RADIX=1` ile açılabilir).
 **Sunumda sınır olarak:** nasion derinliği FLAME şekil uzayından geliyor; Kişi 2'de nazofrontal açı fotoğraftan ~10° geniş ölçülüyor. Nazolabial ve burun konturu ±1–2 mm içinde.
+
+## Doku keskinliği denemesi (5 Aralık ~20:30) — reddedildi, sınır olarak not
+- Girdi sınırı: WhatsApp fotoğrafları 1200×1599 (Kişi 2) / 1536×2048 (Kişi 1). Burunda yalnız ~3,5 px/mm.
+  2048 doku yüzde 5,4 texel/mm (burun 3,5) → doku çözünürlüğü değil **girdi** sınırlıyor. Orijinal (sıkıştırılmamış)
+  fotoğraf ~2–3× daha fazla piksel/mm verir; örnekleme zaten orijinal çözünürlükte (grid_sample).
+- Keskin ayrıntı bandı (en ince Laplacian bantları yalnız en iyi görüntüden, W^12, 2 bant): yüz SSIM
+  Kişi 1 0,635 → 0,587, Kişi 2 0,784 → 0,754 (ön görünüm dahil). W^6, 1 bant: 0,617 / 0,774. Görüntüler arası
+  1–2 px kayma ortalanınca bulanıklık, seçilince kenar kayması oluyor; fotoğrafa benzerlik düştüğü için kapalı
+  (`DETAIL_LEVELS = 0`).
+- 4096 doku: 11 görüntüyle texel başına renk/ağırlık tabloları 8 GB'a sığmadı (10,3 GB, sunucu açıkken).
+  Maskeler yarım çözünürlüğe alındı ama Cst/Wst yine büyük. Yalnız elle: `BURUN3D_TEX4096=1`; otomatik geçiş yok
+  (Kişi 1 güvencesi). Bu fotoğraflarda ek ayrıntı da yok.
+
+## Kulak oturtma + şakak kaması (5 Aralık ~21:15) — kabul
+- **Cam kulak**: FLAME kulağı gerçek kulağa göre 1–2 cm aşağıda/önde kalıyordu; yan fotoğraftaki kulak dokusu kafaya,
+  model kulağına yanak/sakal düşüyordu. Yeni aşama `pipeline/ears.py` (burun ince ayarından sonra, saçtan önce,
+  ~0,4 s): her kulak için öteleme (≤20 mm) + ölçek (0,85–1,30), kulağı yandan gören fotoğraflarda kulağın
+  **üst/arka** dış kenarı saç maskesi sınırına, hiçbir kulak noktası saçın içinde değil. Çevre 25 mm yumuşak geçiş;
+  burun/göz/dudak sabit. Kenar kaybı Kişi 1: 7,1→0,5 / 3,5→0,4; Kişi 2: 27→0,5 / 26→0,8.
+  - İlk deneme (hedef = yüz teni sınırı) kulağı YANAĞA çekti: kulak arkası boyun tenine dayanınca en yakın sınır
+    yanaktı. Saç sınırı güvenilir hedef.
+  - Metrik: SSIM 0,635/0,782 (aynı), profil konturu aynı aralıkta, Kişi 2 ön baş IoU 0,884→0,874 (kulak siluetinin
+    ön görünümde yer değiştirmesi; görsel kazanç için kabul).
+- **Şakak kaması**: sorun saç/kulak "tek en iyi görüntü" bölgesinde video karesinin (video0 0,58) fotoğrafı
+  (sol profil 0,50) kıl payı geçmesiydi — düşük çözünürlüklü, farklı pozlu kama. Artık video ancak fotoğraftan
+  2,5× iyiyse seçilir (`VIDEO_HARD_PENALTY`). Açık renkli kama gitti; görüntüler saç sınırında birkaç mm anlaşmadığı
+  için ince bir ton geçişi kalıyor (sınır).
+  - Reddedilen: saç çizgisi 20 mm'yi tek-görüntü bölgesine almak (şerit kalmadı mı? kaldı; SSIM 0,636→0,629).
+- UV kenar genişletme (`dilate_uv`, 3 px): ada dışındaki kenar texelleri en yakın üçgene atanır (dikiş sızması azalır;
+  texeli hiç olmayan üçgen 33→29). Önbellek sürümü `g3`.
+- Bilinen (önceden var): "uzunluk +5 mm" Kişi 1'de koşudan koşuya 1 üçgen ters çeviriyor (10 oturumdan 7'si);
+  burun ince ayarının koşu farkına bağlı. Ayrı iş.
+
+## Kullanıcı karşılaştırması düzeltmeleri (5 Aralık 21:25–21:55)
+Önce = 21:15 oturumları, sonra = 21:53 (`logs/son_*.log`). Kişi 2 = arayüzde "Kişi 1" yüklenen kişi.
+
+| Ölçü | Kişi 1 önce → sonra | Kişi 2 önce → sonra |
+|---|---|---|
+| Süre (yükleme→model) | 27,9 → 24,9 s | 28,6 → 24,1 s |
+| Tepe VRAM | 5,47 → 5,52 GB | 5,47 → 5,52 GB |
+| Baş IoU ort (ten+saç) | 0,821 → 0,873 | 0,860 → 0,903 |
+| Baş IoU ön | 0,819 → 0,887 | 0,874 → 0,922 |
+| Ön yüz SSIM | 0,715 → 0,741 | 0,838 → 0,862 |
+| SSIM ort (5 foto) | 0,635 → 0,622 | 0,782 → 0,768 |
+| Profil konturu | 0,9/1,2 → 0,8/1,0 mm | 0,7/1,1 → 0,7/1,1 mm |
+
+1. **Saçta ten şeritleri** — kabul. (a) UV: yüz LSCM adası alın + ön saç + şakakları kapsar (kulak merkezinin 25 mm
+   önü, göz hizası üstü); dikişler kafa arkasına/tepeye taşındı (`tools/make_uv.py FRONT_ISLAND`, yüz payı %65,
+   2048'de 5,1 texel/mm; eski UV `assets/flame/flame_uv_v1_backup.npz`). (b) Ada kenarı genişletme 12 px.
+   (c) Saç/ten oylaması: görüntüler segmentasyonda bir texel için saç/ten konusunda anlaşmazsa ağırlıklı çoğunluk
+   kazanır, azınlık renk vermez (Kişi 2'de 143 bin texel). Sol 45°/sol profildeki ten kaması ve çapraz şerit yok.
+2. **Saç hacmi** — kısmen. Aralık −25/+50 mm, Laplacian 0,3→0,03, 300 adım. Baş IoU 0,87/0,90 (hedef 0,95 değil);
+   kalan açık profilde kafa arkası (FLAME ortalama kafa arkası bu kişilerde 1,5–2 cm uzun; H_MIN −40 fark etmedi).
+3. **Boyun** — kısmen. Görülmeyen ten bölgesi düz medyan yerine komşu renkle (push-pull, düz renge ancak dokunun
+   %12'si uzakta). Dışa aktarılan GLB/pafta: çeneden 50 mm aşağısı kesik (34–48 üçgen; doğrulama tam mesh).
+   Çene altı hiçbir fotoğrafta görünmüyor: bulanık yama kalıyor (sınır). Boyun yanlarında ton farkı kalıyor.
+4. **Göz/kaş** — doku kısmı kabul: göz bölgesi (FLAME eye_region, 8 mm geçiş) yalnız ön fotoğraftan. Ön SSIM
+   +0,026/+0,024, 45° SSIM −0,03 (45°'den bakınca göz dokusu önden). Göz kapağı geometrisi (landmark ağırlığı):
+   zaman nedeniyle yapılmadı.
+5. **Çene altı** — reddedildi: aşağı bakan çene altını tek-görüntü bölgesine almak SSIM'i 0,004 düşürdü, görsel
+   kazanç küçük (`BURUN3D_CHIN_HARD=1` ile açılır).
+6. **Kulak** — önceki turda: kulak oturtma + tek en iyi görüntü (foto öncelikli).
+
+## Faz 3 denetimi (5 Aralık 22:00–22:20)
+- **12 araç (F6/F14)**: "uzunluk +5" Kişi 1'de koşudan koşuya 1 iğne üçgeni çeviriyordu. 4× düzgünleştirme denendi:
+  başka oturumlarda 3–4 üçgen → reddedildi. Kalıcı çözüm `regions._unflip`: her doğrusal araç min/max'ta denenir,
+  ters dönen üçgenlerin 1 halkası + ayna eşleri yerel Laplacian ile düzgünleşir, ölçüm köşeleri sabit (mm hatası 0).
+  Kişi 1+2'nin tüm 52 oturumu TAMAM; test_step3 32/32.
+- **Kuyruk**: arayüzde 3 kişi yüklendi, "Tüm kişileri sırayla oluştur" → Kişi 1 23,4 s, Kişi 2 21,9 s (toplam 47,1 s
+  sıra dahil), Kişi 3 15,7 s (videosuz). Her oturumda model.glb, meta.json, changes.json (video_used 6/6/0),
+  pafta.png, pafta.pdf.
+- **F18 hata**: kuyrukta arka planda biten kişinin sayacı sekmesi açılana kadar sayıyordu (329,8 s). Artık iş
+  "done" olunca durur (doğrulama: 24,6 s, sunucu 24,27 s).
+- **F19**: 375 px'te kişi sekmeleri "Kişi/1" diye kırılıyordu; sekmeler kendi satırında, yana kaydırmalı. Taşma yok.
+- F8/F9 (aynı kamera, Öncesi/Sonrası etiketleri), perde, ölçümler, fark haritası (0–3 mm lejant) arayüzde görüldü.
+- GLB (boyun kesik) trimesh'te dokulu açılıyor: ~6320 köşe, ~9930 üçgen, 2048² doku.

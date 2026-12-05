@@ -21,6 +21,8 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 DENSITY = {"face": 2.2, "eyes": 1.5, "rest": 1.0}
+FRONT_ISLAND = True
+FRONT_Z = 0.025          # m, kulak merkezinin onu
 PAD = 3.0 / 4096 * 2      # paketlemede parca arasi bosluk (4096 dokuda ~6 texel)
 
 
@@ -182,6 +184,15 @@ def make(out: Path) -> dict:
     masks = load_masks(ff["masks"])
     vf = np.zeros(len(V), bool); vf[masks["face"]] = True
     ve = np.zeros(len(V), bool); ve[masks["left_eyeball"]] = True; ve[masks["right_eyeball"]] = True
+    # ON BOLGE TEK ADA: yuz + alin + on sac + sakaklar (kulaklarin ~25 mm onu, goz hizasi ustu). Dikis alin/sakak/
+    # sac cizgisinden kafa arkasina/tepeye tasinir (sakakta sac icinden gecen ten rengi serit dikisteydi).
+    ears = np.concatenate([masks["left_ear"], masks["right_ear"]])
+    z_ear = float(V[ears, 2].mean())
+    y_eye = float(V[np.concatenate([masks["left_eyeball"], masks["right_eyeball"]]), 1].mean())
+    vear = np.zeros(len(V), bool); vear[ears] = True
+    front = (V[:, 2] > z_ear + FRONT_Z) & (V[:, 1] > y_eye - 0.01) & ~vear & ~ve
+    if FRONT_ISLAND:
+        vf |= front
     is_face = vf[F].all(1)
     is_eye = ve[F].all(1) & ~is_face
     groups = {"face": np.nonzero(is_face)[0], "eyes": np.nonzero(is_eye)[0],

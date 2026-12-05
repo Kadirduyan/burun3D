@@ -307,9 +307,63 @@ def build_tools(V: np.ndarray, nose_idx: np.ndarray, face_idx: np.ndarray,
 
     out = {}
     for tid, name, unit, lo, hi, view, basic in TOOLS_SPEC:
+        t = tools[tid]
+        if faces is not None and t["type"] == "linear":
+            t = _unflip(V, faces, t, lo, hi)
         out[tid] = {"id": tid, "name": name, "unit": unit, "min": lo, "max": hi, "view": view,
-                    "basic": basic, **tools[tid]}
+                    "basic": basic, **t}
     return out, {k: v.tolist() for k, v in lm.items()}
+
+
+def _unflip(V: np.ndarray, faces: np.ndarray, t: dict, lo: float, hi: float, iters: int = 30) -> dict:
+    """Guvenlik agi: dogrusal arac uc degerlerinde (min/max) ucgen ters ceviriyorsa yalniz o ucgenlerin
+    cevresinde (1 halka + ayna esleri) yer degistirmeyi yerel duzgunlestir. Olcum koseleri (ref) sabit:
+    mm dogrulugu bozulmaz. (Kisi 1: 'uzunluk +5' kanat olugundaki 0,08 mm2 igne ucgeni ceviriyordu.)"""
+    from scipy.sparse import coo_matrix
+
+    idx = np.asarray(t["idx"], np.int64)
+    if not len(idx):
+        return t
+    D = np.zeros_like(V)
+    D[idx] = np.asarray(t["d"]) * t["scale"]
+    refs = set(int(r) for r in t["ref"])
+    F = np.asarray(faces, np.int64)
+    e = np.unique(np.sort(np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), 1), axis=0)
+    n = len(V)
+    A = coo_matrix((np.ones(2 * len(e)), (np.r_[e[:, 0], e[:, 1]], np.r_[e[:, 1], e[:, 0]])), shape=(n, n)).tocsr()
+    deg = np.maximum(np.asarray(A.sum(1)).ravel(), 1)
+
+    def normals(X):
+        return np.cross(X[F[:, 1]] - X[F[:, 0]], X[F[:, 2]] - X[F[:, 0]])
+    n0 = normals(V)
+    ok0 = np.linalg.norm(n0, axis=1) > 1e-14
+    done = 0
+    for it in range(iters):
+        bad = np.zeros(len(F), bool)
+        for v in (lo, hi):
+            if v:
+                bad |= ((n0 * normals(V + v * D)).sum(1) < 0) & ok0
+        if not bad.any():
+            break
+        vs = np.zeros(n, bool)
+        vs[F[bad].ravel()] = True
+        vs |= (A @ vs.astype(np.float64)) > 0                 # 1 halka
+        if TEMPLATE_V is not None and len(TEMPLATE_V) == n:
+            vi = np.nonzero(vs)[0]
+            vs[template_mirror(vi)] = True                     # simetri korunur
+        for r in refs:
+            vs[r] = False
+        nb = (A @ D) / deg[:, None]
+        D[vs] = 0.5 * D[vs] + 0.5 * nb[vs]
+        done = it + 1
+    keep = np.linalg.norm(D, axis=1) > 1e-7 * t["scale"]
+    keep[list(refs)] = True
+    t = dict(t)
+    t["idx"] = np.nonzero(keep)[0].tolist()
+    t["d"] = np.round(D[keep] / t["scale"], 6).tolist()
+    if done:
+        t["unflip_iters"] = done
+    return t
 
 
 def apply_tools(V: np.ndarray, tools: dict, values: dict[str, float]) -> np.ndarray:
