@@ -285,3 +285,11 @@ render'ın örtüşme gürültüsünü keskinlik sayıp 3–10 veriyordu).
 - **3) Boyun** (yalnız GLB/pafta, `run._shape_neck`): çene altı 5 mm'den itibaren 15 mm geçişle boyun kesiti
   çene altı 20 mm halkasının yarıçapına ve en fazla 58 × 62 mm elipse çekilir (omuz kanatları gitti), çene altı
   50 mm'den kesilir, sarkan köşeler kesim düzlemine oturur (düz alt kenar). Yüz/kafa köşeleri değişmez.
+- **Burun deliği kaybı onarım denemesi (02:20–02:40, 20 dk sınırı doldu, kapalı kaldı):**
+  (1) `_unflip` 60 tur + ayna eşleriyle simetrikleştirme → Kişi 1 uzunluk düzeldi ama kolumella 6 ters üçgen;
+  Kişi 2 simetri 0,44 → 0,64–1,31 mm; delik kaybı kapalı Kişi 1 oturumu da bozuldu → geri alındı.
+  (2) Burun ince ayarının son yer değiştirmesi ayna eşleriyle simetrik (`nose_fit`, yalnız delik terimi açıkken) →
+  delik hatası aynı (Kişi 1 9/17 px, Kişi 2 6 px) ama uzunluk/kolumella 1–5 ters üçgen sürüyor.
+  Teşhis: hata simetri değil; delik terimi boşluğun içindeki küçük üçgenleri büzüyor, uzunluk (±5 mm) ve kolumella
+  (±3 mm) uçlarında bunlar ters dönüyor. Sonraki yol: delik bölgesine ayrı, güçlü kenar-uzunluğu/alan koruma
+  düzenlemesi ya da araç ağırlıklarında boşluk köşelerinin sıfırlanması.

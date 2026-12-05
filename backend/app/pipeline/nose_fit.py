@@ -321,6 +321,12 @@ def refine_nose(verts: np.ndarray, faces: np.ndarray, masks: dict[str, np.ndarra
             delta.mul_(torch.clamp(max_shift_mm * MM / (n + 1e-12), max=1.0))
     losses.update({"laplacian": float(lap), "symmetry": float(sym)})
     with torch.no_grad():
+        if nos_terms:
+            # burun deligi terimi taraf taraf ceker: son yer degistirme ayna esleriyle simetriklestirilir
+            # (araclarin ayna testi + ters ucgen; delik konumu her iki tarafta ortalama duzelir)
+            Dw = delta * w_t
+            Ds = 0.5 * (Dw + (Dw * flip)[mir_local])
+            delta.copy_(Ds / w_t.clamp(min=1e-6))
         D = (delta * w_t).norm(dim=1)
         out = current().cpu().numpy()
         if nos_terms and "nostril" in used:
