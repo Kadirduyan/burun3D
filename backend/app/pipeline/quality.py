@@ -56,6 +56,7 @@ FACE_FRAC_WARN = 0.25       # yuz yuksekligi / foto yuksekligi
 PITCH_WARN, ROLL_WARN = 20.0, 15.0
 PROFILE_MIN = 52.0          # |yaw| >= bu -> profil sayilir (gercek veride 90 derece profil ~61-64 olculdu)
 FRONT_MAX = 20.0            # |yaw| < bu -> on
+STEEP_PITCH = 30.0          # |pitch| > bu -> alttan/ustten cekim: on/capraz yuvasina konmaz (on yerine gecmesin)
 
 
 # ---------------------------------------------------------------- yardimcilar
@@ -456,9 +457,16 @@ def auto_assign(images: list[tuple[str, np.ndarray]], analyzer: FaceAnalyzer, se
         if c.yaw is None and segmenter is not None:
             side = profile_side_from_seg(segmenter.categories(img))
         v = classify_view(c, side)
-        score = 999.0 if v is None else (abs((c.yaw if c.yaw is not None else VIEW_YAW[v]) - VIEW_YAW[v]))
+        steep = c.pitch is not None and abs(c.pitch) > STEEP_PITCH
+        if steep:
+            v = None   # alt/ust cekim (pitch ~40 derece) yaw'i ~0 oldugu icin on fotografi yerinden ediyordu
+        pitch_pen = abs(c.pitch) if c.pitch is not None else 0.0
+        score = 999.0 if v is None else (abs((c.yaw if c.yaw is not None else VIEW_YAW[v]) - VIEW_YAW[v])
+                                         + 0.5 * pitch_pen)
+        note = ("alttan/üstten çekim, kullanılmadı" if steep
+                else "yüz noktası yok, siluetten profil" if (c.yaw is None and v) else "")
         report.append({"name": name, "yaw": None if c.yaw is None else round(c.yaw, 1), "view": v,
-                       "note": "yüz noktası yok, siluetten profil" if (c.yaw is None and v) else ""})
+                       "pitch": None if c.pitch is None else round(c.pitch, 1), "note": note})
         if v is not None and (v not in cands or score < cands[v][0]):
             cands[v] = (score, name, img)
     return {"views": {v: (n, im) for v, (_, n, im) in cands.items()}, "report": report}

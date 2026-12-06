@@ -160,10 +160,10 @@ async function dropAll(fileList) {
         setUrl(p, r.view, f);
         p.assignNotes[r.view] = `Otomatik yerleştirildi${r.yaw !== null && r.yaw !== undefined ? ` (açı ${Math.round(r.yaw)}°)` : ""}`;
         placed++;
-      } else unplaced.push(f.name);
+      } else unplaced.push(`${f.name} (${r.note || (r.duplicate ? "aynı açıdan daha iyisi var" : "yüz bulunamadı")})`);
     }
     if (p.status === "empty") p.status = "ready";
-    toast(`${placed} fotoğraf yerleştirildi${unplaced.length ? `, ${unplaced.length} kullanılmadı (aynı açı veya yüz bulunamadı)` : ""}${vids.length ? ", video eklendi" : ""}.`, 4500);
+    toast(`${placed} fotoğraf yerleştirildi${unplaced.length ? `, ${unplaced.length} kullanılmadı: ${unplaced.join(", ")}` : ""}${vids.length ? ", video eklendi" : ""}.`, 4500);
   } catch (e) {
     toast("Otomatik yerleştirme yapılamadı: " + e.message);
   }

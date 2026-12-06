@@ -299,3 +299,11 @@ render'ın örtüşme gürültüsünü keskinlik sayıp 3–10 veriyordu).
   hatası 10 → 8 px); kenar 80 / yön 200 ile de aynı. Varsayılan kapalı kalıyor; açmak: `BURUN3D_NOSTRIL_W=2000`.
 - Süre notu: aynı kodla Kişi 1 33,2 → 40,4 s ölçüldü; artış CPU aşamalarında (doku 8,7 → 11,8 s, doğrulama 5,4 →
   7,6 s), GPU boşta. Makine yükü/ısıl durum; sunum öncesi şarja takılı, diğer uygulamalar kapalı ölçülmeli.
+
+## Otomatik açı atamada alttan çekim hatası (6 Ara 02:40)
+- Belirti: yeni kişi (6 foto, biri alttan) modelinde çift kaş/göz, kaymış dudak, yanakta ikinci kulak; VGGT atlandı (RMS 6,9 mm).
+- Sebep: `auto_assign` yalnız yaw'a bakıyordu; alttan çekim (yaw 0,2°, pitch 42,8°) gerçek önün (yaw −1,1°) yerine "ön" yuvasına girdi.
+  Fit yanlış kamerayla yapıldı (ön landmark hatası 8,8 px), doku iki tutarsız görüntüden harmanlandı.
+- Düzeltme: |pitch| > 30° olan foto ön/çapraz yuvasına konmaz ("alttan/üstten çekim, kullanılmadı"), puana 0,5·|pitch| eklendi.
+  Aynı fotoğraflarla: ön landmark 8,8 → 3,5 px, görüntü net. Kişi 1/2 ataması değişmedi; test_step2 9/9.
+- Kalan: profilde kafa arkası fotoğraftan büyük (saç hacmi), profil fotoğraflarında yüz noktası yok → VGGT yine atlandı (RMS 5,8 mm).
